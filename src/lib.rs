@@ -376,21 +376,21 @@ fn writes_generated_notes(context: &Context, sha: &str, version: &str, path: &st
 /// Whether the document `after` differs from `before` only in the body of its
 /// one `## Unreleased` section, as a pull request may change it to curate it.
 /// A missing document, or one that is not UTF-8, is never a curation.
-fn curates_unreleased(before: &Option<String>, after: &Option<String>, tag_prefix: &str) -> bool {
-    matches!((before, after), (Some(before), Some(after)) if document::changes_only_unreleased(before, after, tag_prefix))
+fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
+    matches!((before, after), (Some(before), Some(after)) if document::changes_only_unreleased(before, after))
 }
 
 /// Fail when `head` changes the release document since its merge base with
-/// `base` in any way but a release commit or a change to the body of its
+/// `base` in any way but a release commit or a curation of its
 /// `## Unreleased` section, since release notes are generated from Git history.
 /// Every commit that changes the document, merges aside, must be a release
-/// commit or change only that body relative to its first parent; unless a
-/// release commit is among them, the change as a whole must also be confined to
-/// that body, which catches an edit made in a merge. The `## Unreleased` heading
-/// must stay as it is, exactly once, and the document must keep its line
-/// endings and mode; the body, as the release writes it, must keep the
-/// generated items in its lists and may have no heading of level 2 or higher,
-/// none titled as a release would be and none that repeats a title. A release commit carries a
+/// commit or, relative to its first parent, change only that section's body or
+/// add the section where a release would go, keeping the document's other
+/// bytes, line endings and mode, with a body of the curated shape: optional
+/// `**Breaking changes**` and `**Changes**` lead-ins, each followed by one
+/// bullet list of single-paragraph items without raw HTML. Unless a release
+/// commit is among them, the change as a whole must be such a curation too,
+/// which catches an edit made in a merge. A release commit carries a
 /// `Release: VERSION` trailer and writes exactly the notes generated for
 /// `VERSION` from its first parent's history, so a trailer alone, which any
 /// commit message or pull request description can carry, is not enough. `head`
@@ -422,12 +422,8 @@ pub fn check(
     let mode =
         |revision: &str| entry(revision).map(|entry| entry.split(' ').next().map(str::to_owned));
     let document = |revision: &str| history::document_at(context, revision, &path);
-    let tag_prefix = Project::read(context.root())
-        .map(|project| project.tag_prefix)
-        .unwrap_or_else(|_| "v".to_owned());
     let curates = |before: &str, after: &str| {
-        mode(before) == mode(after)
-            && curates_unreleased(&document(before), &document(after), &tag_prefix)
+        mode(before) == mode(after) && curates_unreleased(&document(before), &document(after))
     };
     let changed = entry(&merge_base) != entry(&head);
     let (mut releases, mut edits) = (0, Vec::new());
@@ -455,7 +451,7 @@ pub fn check(
             ""
         };
         return Err(Error::new(format!(
-            "{path} is generated from Git history when a release is prepared, so a pull request may change only the body of its `## Unreleased` section, keeping the document's line endings and leaving a body whose release keeps the generated items in its lists and has no heading of level 2 or higher, titled as a release, or repeating a title, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
+            "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section before the newest release's or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one bullet list, then an optional `**Changes**` lead-in and one bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
         )));
     }
     bake::value(BTreeMap::from([

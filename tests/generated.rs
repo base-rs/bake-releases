@@ -1042,19 +1042,15 @@ fn checks_allow_pull_requests_to_change_only_the_unreleased_body() {
             fails(&fixture, &sha[..12]);
         }
 
-        // Adding the section to a document without one.
+        // Removing the section fails, though adding it back passes.
         fixture.git(&["reset", "--quiet", "--hard", &base]);
         let released = fixture.commit(
             &[("releases.md", &RELEASES.replace('\n', ending))],
             "Remove the section. (#23)",
         );
-        let restored = fixture.commit(&[("releases.md", &curation)], "Add it back. (#24)");
-        let error = fixture.call("releases:check", &[&base]).unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains(&format!("but {}, {}", &restored[..12], &released[..12])),
-            "{message}"
-        );
+        fails(&fixture, &released[..12]);
+        fixture.commit(&[("releases.md", &curation)], "Add it back. (#24)");
+        fails(&fixture, &released[..12]);
 
         // An edit to a released section made only in a merge of a curation.
         fixture.git(&["reset", "--quiet", "--hard", &base]);
@@ -1158,4 +1154,86 @@ fn a_project_below_its_document_supersedes_whatever_diff_relative_says() {
     );
     fixture.git(&["config", "diff.relative", "true"]);
     assert_eq!(notes(), expected);
+}
+
+#[test]
+fn a_pull_request_can_add_the_unreleased_section_after_a_release() {
+    let fixture = Fixture::new(RELEASES);
+    fixture.commit(
+        &[("src/early.rs", "// Early.\n")],
+        "Break early. (#7)\n\nBreaking: Early.",
+    );
+    fixture.release("v0.2.0");
+    fixture.git(&["tag", "v0.2.0"]);
+    fixture.commit(
+        &[("src/next.rs", "// Next.\n")],
+        "Break next. (#8)\n\nBreaking: Next, as first written.",
+    );
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    let released = fixture.releases();
+    assert!(!released.contains("## Unreleased"));
+
+    // The section goes where the next release's will, with a curated body.
+    let curation = released.replacen(
+        "## v0.2.0",
+        "## Unreleased\n\n**Breaking changes**\n\n- Next, as it shipped.\n\n## v0.2.0",
+        1,
+    );
+    fixture.commit(
+        &[("releases.md", &curation)],
+        "Curate the next release. (#9)",
+    );
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        serde_json::json!({"changed": true, "curated": true, "release": false})
+    );
+    fixture.commit(
+        &[("src/later.rs", "// Later.\n")],
+        "Break later. (#10)\n\nBreaking: Later.",
+    );
+    let notes = fixture
+        .call("releases:notes", &["Unreleased", "--repository", ""])
+        .unwrap();
+    assert_eq!(
+        notes,
+        "**Breaking changes**\n\n- Next, as it shipped.\n- Later. (#10)\n\n**Changes**\n\n- Break later. (#10)\n- Curate the next release. (#9)\n- Break next. (#8)\n"
+    );
+
+    // Anywhere else, or with a body of another shape, it fails.
+    for (wrong, message) in [
+        (
+            released.replacen("## v0.1.0", "## Unreleased\n\n- A.\n\n## v0.1.0", 1),
+            "elsewhere",
+        ),
+        (
+            released.replacen("## v0.2.0", "## Unreleased\n\nProse.\n\n## v0.2.0", 1),
+            "prose",
+        ),
+    ] {
+        fixture.git(&["reset", "--quiet", "--hard", &base]);
+        let sha = fixture.commit(&[("releases.md", &wrong)], "Add it. (#11)");
+        let error = fixture.call("releases:check", &[&base]).unwrap_err();
+        assert!(error.to_string().contains(&sha[..12]), "{message}: {error}");
+    }
+
+    // The next release writes the curated list and verifies.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    fixture.commit(
+        &[("releases.md", &curation)],
+        "Curate the next release. (#9)",
+    );
+    fixture.release("v0.3.0");
+    assert!(fixture.call("releases:verify", &["v0.3.0"]).is_ok());
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        serde_json::json!({"changed": true, "curated": false, "release": true})
+    );
+    assert!(
+        fixture
+            .call("releases:notes", &["v0.3.0", "--path", "releases.md"])
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("\n**Breaking changes**\n\n- Next, as it shipped.\n\n**Changes**")
+    );
 }
