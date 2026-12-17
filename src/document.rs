@@ -213,37 +213,45 @@ pub(crate) fn has_breaking_changes(kept: &str) -> bool {
     !split_kept(&unix_line_endings(kept)).0.is_empty()
 }
 
-/// The document split around its one `Unreleased` section: everything up to
-/// and including the heading line, the body, and everything from the next
-/// heading of the same or a higher level. `None` when no heading, or more than
-/// one, says `Unreleased`.
-fn unreleased_parts(document: &str) -> Option<[&str; 3]> {
-    let headings = headings(document);
-    let heading = unique_heading(&headings, "Unreleased").ok()?;
-    let end = section_end(document, &headings, heading);
-    Some([
-        &document[..heading.body_start],
-        &document[heading.body_start..end],
-        &document[end..],
-    ])
+/// The byte offsets of the body of the document's one `Unreleased` section,
+/// from after its heading line to the next heading of the same or a higher
+/// level, or `None` when no heading, or more than one, says `Unreleased`.
+fn unreleased_section(document: &str, headings: &[Heading]) -> Option<Range<usize>> {
+    let heading = unique_heading(headings, "Unreleased").ok()?;
+    Some(heading.body_start..section_end(document, headings, heading))
 }
 
 /// The body of the document's one `Unreleased` section with its line endings
 /// made `\n`, or `None` when it has no such section or more than one.
 pub(crate) fn unreleased_body(document: &str) -> Option<String> {
-    unreleased_parts(document).map(|[_, body, _]| unix_line_endings(body))
+    unreleased_section(document, &headings(document)).map(|body| unix_line_endings(&document[body]))
 }
 
 /// Whether `after` differs from `before` only in the body of their one
-/// `Unreleased` section: both have exactly one, and every byte before its body,
-/// the heading line included, and from the end of its body on is unchanged.
+/// `Unreleased` section: both have exactly one, every byte before its body,
+/// the heading line included, and from the end of its body on is unchanged,
+/// the document keeps its line endings, and no heading in the body repeats the
+/// title of another heading, which would make that heading ambiguous.
 pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
-    match (unreleased_parts(before), unreleased_parts(after)) {
-        (Some([head, _, tail]), Some([new_head, _, new_tail])) => {
-            head == new_head && tail == new_tail
-        }
-        _ => false,
-    }
+    let (old, new) = (headings(before), headings(after));
+    let (Some(old_body), Some(new_body)) = (
+        unreleased_section(before, &old),
+        unreleased_section(after, &new),
+    ) else {
+        return false;
+    };
+    let repeated = new.iter().any(|heading| {
+        new_body.contains(&heading.start)
+            && new
+                .iter()
+                .filter(|other| other.title == heading.title)
+                .count()
+                > 1
+    });
+    before[..old_body.start] == after[..new_body.start]
+        && before[old_body.end..] == after[new_body.end..]
+        && line_ending(before) == line_ending(after)
+        && !repeated
 }
 
 const BREAKING_LEAD_IN: &str = "**Breaking changes**";
@@ -730,6 +738,10 @@ mod tests {
                 document.replace("- Kept.", "- Kept.\n\n## Unreleased\n\n- Again."),
                 document.replace("- Kept.", "- Kept.\n\n## v0.0.9\n\n- Sneaked."),
                 document.replace("- Kept.", "- Kept.\n\n# Title"),
+                // A subheading that makes another heading ambiguous.
+                document.replace("- Kept.", "- Kept.\n\n### v0.1.0\n\n- Forged."),
+                document.replace("- Kept.", "- Kept.\n\n### Releases"),
+                document.replace("- Kept.", "### Detail\n\n### Detail"),
                 // A fence or comment that swallows the released sections.
                 document.replace("- Kept.", "```"),
                 document.replace("- Kept.", "<!--"),
@@ -746,9 +758,11 @@ mod tests {
                 let after = after.replace('\n', ending);
                 assert!(!changes_only_unreleased(&before, &after), "{after:?}");
             }
-            // Line endings may change only within the body.
-            let mixed = before.replacen(&format!("- Kept.{ending}"), "- Kept.\r\n", 1);
+            // Line endings may change within the body, but not the document's.
+            let mixed = before.replacen(&format!("- Kept.{ending}"), "- Kept.\n", 1);
             assert!(changes_only_unreleased(&before, &mixed));
+            let mixed = before.replacen(&format!("- Kept.{ending}"), "- Kept.\r\n", 1);
+            assert_eq!(changes_only_unreleased(&before, &mixed), ending == "\r\n");
             if ending != "\n" {
                 assert!(!changes_only_unreleased(&before, document));
             }

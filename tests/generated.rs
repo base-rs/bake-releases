@@ -795,6 +795,13 @@ fn a_curated_breaking_list_replaces_the_paragraphs_of_commits_up_to_its_curation
         ]
     );
 
+    // Following the document's renames does not change the history searched.
+    fixture.git(&["config", "log.follow", "true"]);
+    assert_eq!(
+        fixture.call("releases:notes", &["Unreleased"]).unwrap(),
+        expected
+    );
+
     // A scope that leaves out the document still supersedes by position.
     let scoped = fixture.call(
         "releases:notes",
@@ -932,8 +939,11 @@ fn a_curated_list_from_before_the_release_range_supersedes_nothing() {
             .all(|(_, superseded)| !superseded)
     );
 
-    // Without history before it, the first commit is the curation.
+    // Without history before it, the first commit is the curation, whatever
+    // the configuration says about following and showing the root.
     let bare = Fixture::empty();
+    bare.git(&["config", "log.showRoot", "false"]);
+    bare.git(&["config", "log.follow", "true"]);
     bare.commit(
         &[("releases.md", &curated(UNRELEASED, CURATED))],
         "Start.\n\nBreaking: Superseded.",
@@ -954,7 +964,22 @@ fn a_curated_list_from_before_the_release_range_supersedes_nothing() {
     let error = bare
         .call("releases:notes", &["Unreleased", "--path", &path])
         .unwrap_err();
-    assert!(error.to_string().contains(": git log"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("its history cannot be read at HEAD"),
+        "{error}"
+    );
+    // An absolute path inside the project is read from history like a relative one.
+    let absolute = bare.root().join("releases.md");
+    assert_eq!(
+        bare.call(
+            "releases:notes",
+            &["Unreleased", "--path", absolute.to_str().unwrap()]
+        )
+        .unwrap(),
+        bare.call("releases:notes", &["Unreleased"]).unwrap()
+    );
 }
 
 #[test]
@@ -1005,6 +1030,15 @@ fn checks_allow_pull_requests_to_change_only_the_unreleased_body() {
             fixture.git(&["reset", "--quiet", "--hard", &base]);
             fixture.commit(&[("releases.md", &curation)], "Curate. (#20)");
             let sha = fixture.commit(&[("releases.md", &edit)], "Edit. (#22)");
+            fails(&fixture, &sha[..12]);
+        }
+
+        // A curation that brings CRLF line endings into an LF document, which
+        // the release would then write with.
+        if ending == "\n" {
+            fixture.git(&["reset", "--quiet", "--hard", &base]);
+            let mixed = curation.replacen("Curated:", "Curated:\r\n", 1);
+            let sha = fixture.commit(&[("releases.md", &mixed)], "Edit. (#22)");
             fails(&fixture, &sha[..12]);
         }
 
@@ -1066,4 +1100,36 @@ fn checks_allow_pull_requests_to_change_only_the_unreleased_body() {
         fixture.git(&["commit", "--quiet", "--all", "--no-edit"]);
         passes(&fixture);
     }
+}
+
+#[test]
+fn checks_compare_the_bytes_and_mode_of_the_document() {
+    let fixture = Fixture::new(UNRELEASED);
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    let fails = |fixture: &Fixture, base: &str, sha: &str| {
+        let error = fixture.call("releases:check", &[base]).unwrap_err();
+        assert!(error.to_string().contains(&sha[..12]), "{error}");
+    };
+    fixture.git(&["update-index", "--chmod=+x", "releases.md"]);
+    fixture.git(&[
+        "commit",
+        "--quiet",
+        "--message",
+        "Make it executable. (#28)",
+    ]);
+    let sha = fixture.git(&["rev-parse", "HEAD"]);
+    fails(&fixture, &base, &sha);
+
+    // A document that is not UTF-8 cannot be curated, even where lossy text
+    // would compare equal outside the body.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    let mut bytes = UNRELEASED.as_bytes().to_vec();
+    bytes.extend_from_slice(b"- Bad \xff.\n");
+    fs::write(fixture.root().join("releases.md"), &bytes).unwrap();
+    let invalid = fixture.commit(&[], "Add a byte.");
+    let mut edited = curated(UNRELEASED, CURATED).into_bytes();
+    edited.extend_from_slice(b"- Bad \xfe.\n");
+    fs::write(fixture.root().join("releases.md"), &edited).unwrap();
+    let sha = fixture.commit(&[], "Curate. (#29)");
+    fails(&fixture, &invalid, &sha);
 }

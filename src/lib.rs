@@ -133,7 +133,7 @@ fn generate(
     let commits = history::commits(context, &range, &pathspec)?;
     let kept = extract_notes(document, "Unreleased").unwrap_or_default();
     let superseded: HashSet<String> = if document::has_breaking_changes(kept) {
-        history::superseded(context, &range, path)?
+        history::superseded(context, &range, until, path)?
             .into_iter()
             .collect()
     } else {
@@ -161,6 +161,13 @@ impl Generated {
         }
         Ok(self)
     }
+}
+
+/// The path of the release document for Git: relative to the project root,
+/// where an absolute path inside it is made relative.
+fn history_path(context: &Context, path: &Path) -> String {
+    let path = path.strip_prefix(context.root()).unwrap_or(path);
+    path.to_string_lossy().into_owned()
 }
 
 fn read_document(path: &Path) -> Result<String> {
@@ -197,7 +204,7 @@ pub fn notes(
             exclude,
             repository,
         };
-        let path = path.to_string_lossy();
+        let path = history_path(context, &path);
         let generated = generate(context, None, "HEAD", options, &document, &path)?;
         let kept = extract_notes(&document, "Unreleased").unwrap_or_default();
         return Ok(generated.notes.render(kept));
@@ -222,7 +229,7 @@ pub fn update(
     #[bake(help = "Repository URL for links; by default, the manifest's `repository`.")]
     repository: Option<String>,
 ) -> Result<()> {
-    let relative = path.to_string_lossy().into_owned();
+    let relative = history_path(context, &path);
     let path = context.root().join(path).canonicalize()?;
     let document = fs::read_to_string(&path)?;
     let options = Options {
@@ -321,7 +328,7 @@ pub fn verify(
     #[bake(help = "Repository URL for links; by default, the manifest's `repository`.")]
     repository: Option<String>,
 ) -> Result<Value> {
-    let path = path.to_string_lossy();
+    let path = history_path(context, &path);
     let sha = history::resolve(context, &sha)?;
     let parent = history::resolve(context, &format!("{sha}^1"))?;
     let options = Options {
@@ -368,7 +375,7 @@ fn writes_generated_notes(context: &Context, sha: &str, version: &str, path: &st
 
 /// Whether the document `after` differs from `before` only in the body of its
 /// one `## Unreleased` section, as a pull request may change it to curate it.
-/// A missing document is never a curation.
+/// A missing document, or one that is not UTF-8, is never a curation.
 fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
     matches!((before, after), (Some(before), Some(after)) if document::changes_only_unreleased(before, after))
 }
@@ -380,7 +387,8 @@ fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
 /// commit or change only that body relative to its first parent; unless a
 /// release commit is among them, the change as a whole must also be confined to
 /// that body, which catches an edit made in a merge. The `## Unreleased` heading
-/// must stay as it is, exactly once. A release commit carries a
+/// must stay as it is, exactly once, and the document must keep its line
+/// endings and mode and gain no heading that repeats another's title. A release commit carries a
 /// `Release: VERSION` trailer and writes exactly the notes generated for
 /// `VERSION` from its first parent's history, so a trailer alone, which any
 /// commit message or pull request description can carry, is not enough. `head`
@@ -403,17 +411,22 @@ pub fn check(
             ("release", false),
         ]));
     }
-    let path = path.to_string_lossy();
+    let path = history_path(context, &path);
     let base = history::resolve(context, &base)?;
     let head = history::resolve(context, &head)?;
     let merge_base = history::merge_base(context, &base, &head)?;
     let editors = history::editors(context, &base, &head, &path)?;
-    let document = |revision: &str| history::file_at(context, revision, &path).ok();
-    let (before, after) = (document(&merge_base), document(&head));
-    let changed = before != after;
+    let entry = |revision: &str| history::entry_at(context, revision, &path);
+    let mode =
+        |revision: &str| entry(revision).map(|entry| entry.split(' ').next().map(str::to_owned));
+    let document = |revision: &str| history::document_at(context, revision, &path);
+    let curates = |before: &str, after: &str| {
+        mode(before) == mode(after) && curates_unreleased(&document(before), &document(after))
+    };
+    let changed = entry(&merge_base) != entry(&head);
     let (mut releases, mut edits) = (0, Vec::new());
     for (sha, release) in &editors {
-        if curates_unreleased(&document(&format!("{sha}^1")), &document(sha)) {
+        if curates(&format!("{sha}^1"), sha) {
             continue;
         }
         if !release.is_empty() && writes_generated_notes(context, sha, release, &path) {
@@ -422,7 +435,7 @@ pub fn check(
             edits.push((sha.get(..12).unwrap_or(sha), !release.is_empty()));
         }
     }
-    let confined = releases > 0 || curates_unreleased(&before, &after);
+    let confined = releases > 0 || curates(&merge_base, &head);
     if changed && (!edits.is_empty() || !confined) {
         let commits = if edits.is_empty() {
             "a merge".to_owned()
