@@ -1,6 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use crate::history::Version;
 use bake::{Error, Result};
 use base_markdown::{
     Document, NodeId, ParseOptions,
@@ -227,14 +228,47 @@ pub(crate) fn unreleased_body(document: &str) -> Option<String> {
     unreleased_section(document, &headings(document)).map(|body| unix_line_endings(&document[body]))
 }
 
+/// Generated text that a curated body must leave as list items.
+const PROBES: [&str; 2] = ["bakereleasesprobebreaking", "bakereleasesprobechange"];
+
+/// Whether each of the [`PROBES`] is the whole text of an item of a
+/// document-level list in `rendered`.
+fn probes_are_items(rendered: &str) -> bool {
+    let document = Document::parse(rendered, &ParseOptions::default())
+        .expect("the built-in Markdown parser produces a valid document");
+    let items: Vec<String> = document
+        .children(document.root())
+        .filter(|id| {
+            matches!(
+                document.node(*id).unwrap().kind,
+                EventKind::Start(Tag::List { .. })
+            )
+        })
+        .flat_map(|list| document.children(list).collect::<Vec<_>>())
+        .map(|item| document.text_content(item).trim().to_owned())
+        .collect();
+    PROBES
+        .iter()
+        .all(|probe| items.iter().any(|item| item == probe))
+}
+
+/// Whether a heading title names a version: from its first digit on, it is a
+/// semantic version, as in `v0.3.0` or `base-v1.0.0-rc.1`.
+fn names_a_version(title: &str) -> bool {
+    let version = title.trim_start_matches(|character: char| !character.is_ascii_digit());
+    Version::parse(version).is_some()
+}
+
 /// Whether `after` differs from `before` only in the body of their one
 /// `Unreleased` section: both have exactly one, every byte before its body,
 /// the heading line included, and from the end of its body on is unchanged,
 /// and the document keeps its line endings. The body must also keep its place
-/// once released: as [`Notes::render`] writes it, which turns setext and
-/// indented headings into ATX ones, it may have no heading of level 2 or
-/// higher, which would end the release's section, and none that says
-/// `Unreleased` or repeats a title, which would make a heading ambiguous.
+/// once released, as [`Notes::render`] writes it with generated items, which
+/// turns setext and indented headings into ATX ones: the generated breaking
+/// changes and changes must still be items of its lists, and it may have no
+/// heading of level 2 or higher, which would end the release's section, none
+/// that names a version, and none that says `Unreleased` or repeats a title,
+/// which would make a heading ambiguous.
 pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
     let (old, new) = (headings(before), headings(after));
     let (Some(old_body), Some(new_body)) = (
@@ -243,22 +277,27 @@ pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
     ) else {
         return false;
     };
-    let rendered = Notes::default().render(&after[new_body.clone()]);
-    let released = headings(&rendered);
+    let probes = Notes {
+        breaking: vec![PROBES[0].to_owned()],
+        entries: vec![PROBES[1].to_owned()],
+    };
+    let rendered = probes.render(&after[new_body.clone()]);
     let mut titles: Vec<&str> = new
         .iter()
         .filter(|heading| !new_body.contains(&heading.start))
         .map(|heading| heading.title.as_str())
         .collect();
+    let released = headings(&rendered);
     let misplaced = released.iter().any(|heading| {
         let repeated = titles.contains(&heading.title.as_str());
         titles.push(&heading.title);
-        heading.level <= 2 || repeated
+        heading.level <= 2 || repeated || names_a_version(&heading.title)
     });
     before[..old_body.start] == after[..new_body.start]
         && before[old_body.end..] == after[new_body.end..]
         && line_ending(before) == line_ending(after)
         && !misplaced
+        && probes_are_items(&rendered)
 }
 
 const BREAKING_LEAD_IN: &str = "**Breaking changes**";
@@ -726,6 +765,9 @@ mod tests {
                 "",
                 "### Detail\n\nText.\n",
                 "   ### Detail\n\nText.\n\n#### More\n",
+                "<details>\n\nClosed.\n\n</details>\n\n- Kept.\n",
+                "### Version 2 of the API\n",
+                "- Kept.\n\n<!-- A comment. -->\n",
                 "- Kept.\n\n```\n## Fenced\n```\n",
             ];
             for body in allowed {
@@ -756,6 +798,16 @@ mod tests {
                 document.replace("- Kept.", "v0.0.9\n======\n\n- Forged."),
                 document.replace("- Kept.", "   ### v0.1.0"),
                 document.replace("- Kept.", "Detail\n------"),
+                // A heading that names a version, even one not yet released.
+                document.replace("- Kept.", "- Kept.\n\n### v0.3.0\n\n- Plan."),
+                document.replace("- Kept.", "- Kept.\n\n### Moving to base-v1.0.0-rc.1"),
+                // A block left open that would take in the generated items.
+                document.replace("- Kept.", "- Kept.\n\n<!--"),
+                document.replace("- Kept.", "**Breaking changes**\n\n- Curated.\n\n<details>"),
+                document.replace("- Kept.", "- Kept.\n\n<div align=\"center\">"),
+                document.replace("- Kept.", "<h2>v0.1.0</h2>"),
+                document.replace("- Kept.", "- Kept.\n\n<br>"),
+                document.replace("- Kept.", "<details>\n\nClosed.\n\n</details>"),
                 // A fence or comment that swallows the released sections.
                 document.replace("- Kept.", "```"),
                 document.replace("- Kept.", "<!--"),
@@ -781,6 +833,19 @@ mod tests {
                 assert!(!changes_only_unreleased(&before, document));
             }
         }
+        // A last section left open would take in the generated items too.
+        let last = "# Releases\n\n## Unreleased\n\n- Kept.\n";
+        for body in ["<!--", "```", "~~~", "<div>"] {
+            let after = last.replace(
+                "- Kept.",
+                &format!("**Breaking changes**\n\n- Curated.\n\n{body}"),
+            );
+            assert!(!changes_only_unreleased(last, &after), "{body:?}");
+        }
+        assert!(changes_only_unreleased(
+            last,
+            &last.replace("- Kept.", "- Changed.")
+        ));
         // Both documents need exactly one `Unreleased` heading.
         let released = "# Releases\n\n## v0.1.0\n\n- First.\n";
         let added = "# Releases\n\n## Unreleased\n\n- New.\n\n## v0.1.0\n\n- First.\n";

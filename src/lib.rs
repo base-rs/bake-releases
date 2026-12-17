@@ -388,8 +388,9 @@ fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
 /// release commit is among them, the change as a whole must also be confined to
 /// that body, which catches an edit made in a merge. The `## Unreleased` heading
 /// must stay as it is, exactly once, and the document must keep its line
-/// endings and mode; the body, as the release writes it, may have no heading
-/// of level 2 or higher and none that repeats a title. A release commit carries a
+/// endings and mode; the body, as the release writes it, must keep the
+/// generated items in its lists and may have no heading of level 2 or higher,
+/// none that names a version and none that repeats a title. A release commit carries a
 /// `Release: VERSION` trailer and writes exactly the notes generated for
 /// `VERSION` from its first parent's history, so a trailer alone, which any
 /// commit message or pull request description can carry, is not enough. `head`
