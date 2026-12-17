@@ -1133,3 +1133,29 @@ fn checks_compare_the_bytes_and_mode_of_the_document() {
     let sha = fixture.commit(&[], "Curate. (#29)");
     fails(&fixture, &invalid, &sha);
 }
+
+#[test]
+fn a_project_below_its_document_supersedes_whatever_diff_relative_says() {
+    let fixture = Fixture::new(UNRELEASED);
+    fixture.commit(&[("crate/Cargo.toml", MANIFEST)], "Add a crate. (#7)");
+    fixture.commit(
+        &[("releases.md", &curated(UNRELEASED, CURATED))],
+        "Curate the breaking changes. (#8)",
+    );
+    let notes = || {
+        let registry = Registry::discover().unwrap();
+        let mut context = registry.context(fixture.root().join("crate"));
+        let arguments = ["Unreleased", "--path", "../releases.md"];
+        context.call("releases:notes", &arguments).unwrap()
+    };
+    let expected = notes();
+    assert!(
+        expected
+            .as_str()
+            .unwrap()
+            .starts_with("**Breaking changes**\n\n- Curated: `parse` returns a `Result`.\n\n"),
+        "{expected}"
+    );
+    fixture.git(&["config", "diff.relative", "true"]);
+    assert_eq!(notes(), expected);
+}

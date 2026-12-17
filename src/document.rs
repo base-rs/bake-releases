@@ -230,8 +230,11 @@ pub(crate) fn unreleased_body(document: &str) -> Option<String> {
 /// Whether `after` differs from `before` only in the body of their one
 /// `Unreleased` section: both have exactly one, every byte before its body,
 /// the heading line included, and from the end of its body on is unchanged,
-/// the document keeps its line endings, and no heading in the body repeats the
-/// title of another heading, which would make that heading ambiguous.
+/// and the document keeps its line endings. The body must also keep its place
+/// once released: as [`Notes::render`] writes it, which turns setext and
+/// indented headings into ATX ones, it may have no heading of level 2 or
+/// higher, which would end the release's section, and none that says
+/// `Unreleased` or repeats a title, which would make a heading ambiguous.
 pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
     let (old, new) = (headings(before), headings(after));
     let (Some(old_body), Some(new_body)) = (
@@ -240,18 +243,22 @@ pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
     ) else {
         return false;
     };
-    let repeated = new.iter().any(|heading| {
-        new_body.contains(&heading.start)
-            && new
-                .iter()
-                .filter(|other| other.title == heading.title)
-                .count()
-                > 1
+    let rendered = Notes::default().render(&after[new_body.clone()]);
+    let released = headings(&rendered);
+    let mut titles: Vec<&str> = new
+        .iter()
+        .filter(|heading| !new_body.contains(&heading.start))
+        .map(|heading| heading.title.as_str())
+        .collect();
+    let misplaced = released.iter().any(|heading| {
+        let repeated = titles.contains(&heading.title.as_str());
+        titles.push(&heading.title);
+        heading.level <= 2 || repeated
     });
     before[..old_body.start] == after[..new_body.start]
         && before[old_body.end..] == after[new_body.end..]
         && line_ending(before) == line_ending(after)
-        && !repeated
+        && !misplaced
 }
 
 const BREAKING_LEAD_IN: &str = "**Breaking changes**";
@@ -718,6 +725,7 @@ mod tests {
                 "**Breaking changes**\n\n- Curated.\n\n**Changes**\n\n- Kept.\n",
                 "",
                 "### Detail\n\nText.\n",
+                "   ### Detail\n\nText.\n\n#### More\n",
                 "- Kept.\n\n```\n## Fenced\n```\n",
             ];
             for body in allowed {
@@ -742,6 +750,12 @@ mod tests {
                 document.replace("- Kept.", "- Kept.\n\n### v0.1.0\n\n- Forged."),
                 document.replace("- Kept.", "- Kept.\n\n### Releases"),
                 document.replace("- Kept.", "### Detail\n\n### Detail"),
+                // Headings that become ATX ones once released.
+                document.replace("- Kept.", "- Kept.\n\nMigration notes below\n---"),
+                document.replace("- Kept.", "Unreleased\n----------\n\n- x"),
+                document.replace("- Kept.", "v0.0.9\n======\n\n- Forged."),
+                document.replace("- Kept.", "   ### v0.1.0"),
+                document.replace("- Kept.", "Detail\n------"),
                 // A fence or comment that swallows the released sections.
                 document.replace("- Kept.", "```"),
                 document.replace("- Kept.", "<!--"),

@@ -35,6 +35,8 @@ fn run(
             "-c",
             "log.showRoot=true",
             "-c",
+            "diff.relative=false",
+            "-c",
             "core.quotePath=false",
         ])
         .args(arguments)
