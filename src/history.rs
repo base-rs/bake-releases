@@ -5,7 +5,7 @@
 //! revisions explicitly and disables configuration that changes `git log`
 //! output, so the same history always gives the same notes.
 
-use crate::document::Commit;
+use crate::document::{Commit, unreleased_body};
 use bake::{Context, Error, Result};
 use std::cmp::Ordering;
 
@@ -17,18 +17,25 @@ const FIELD: char = '\x1f';
 const RECORD: char = '\x1e';
 
 /// Run `program`, failing unless it exits with one of `accepted` codes, and
-/// return the code with standard output.
+/// return the code with standard output. Configuration that changes which
+/// commits `git log` lists, or how, is overridden.
 fn run(
     context: &Context,
     program: &str,
     arguments: &[&str],
     accepted: &[i32],
-) -> Result<(i32, String)> {
+) -> Result<(i32, Vec<u8>)> {
     let output = context
         .command(program)
         .args([
             "-c",
             "log.showSignature=false",
+            "-c",
+            "log.follow=false",
+            "-c",
+            "log.showRoot=true",
+            "-c",
+            "diff.relative=false",
             "-c",
             "core.quotePath=false",
         ])
@@ -36,9 +43,7 @@ fn run(
         .output()
         .map_err(|error| Error::new(format!("could not run {program}: {error}")))?;
     match output.status.code() {
-        Some(code) if accepted.contains(&code) => {
-            Ok((code, String::from_utf8_lossy(&output.stdout).into_owned()))
-        }
+        Some(code) if accepted.contains(&code) => Ok((code, output.stdout)),
         _ => Err(Error::new(format!(
             "{program} {} failed: {}",
             arguments.join(" "),
@@ -48,7 +53,8 @@ fn run(
 }
 
 fn git_text(context: &Context, arguments: &[&str]) -> Result<String> {
-    run(context, "git", arguments, &[0]).map(|(_, output)| output)
+    run(context, "git", arguments, &[0])
+        .map(|(_, output)| String::from_utf8_lossy(&output).into_owned())
 }
 
 /// Resolve a revision to a full commit SHA.
@@ -67,13 +73,19 @@ pub(crate) fn file_at(context: &Context, revision: &str, path: &str) -> Result<S
     git_text(context, &["show", &format!("{revision}:./{path}")])
 }
 
-/// Whether `head` changes `path` relative to its merge base with `base`.
-pub(crate) fn changes(context: &Context, base: &str, head: &str, path: &str) -> Result<bool> {
-    let range = format!("{base}...{head}");
-    let path = format!("./{path}");
-    let arguments = ["diff", "--quiet", "--no-ext-diff", &range, "--", &path];
-    let (code, _) = run(context, "git", &arguments, &[0, 1])?;
-    Ok(code == 1)
+/// The file, relative to the project root, as it is in `revision`, when it
+/// exists there and is valid UTF-8.
+pub(crate) fn document_at(context: &Context, revision: &str, path: &str) -> Option<String> {
+    let arguments = ["show", &format!("{revision}:./{path}")];
+    let (_, output) = run(context, "git", &arguments, &[0]).ok()?;
+    String::from_utf8(output).ok()
+}
+
+/// The mode and object of the file, relative to the project root, in
+/// `revision`, which are the same in two revisions exactly when the file is.
+/// Empty when the file does not exist there.
+pub(crate) fn entry_at(context: &Context, revision: &str, path: &str) -> Option<String> {
+    git_text(context, &["ls-tree", revision, "--", &format!("./{path}")]).ok()
 }
 
 /// The commits reachable from `head` but not `base`, other than merges, that
@@ -113,19 +125,89 @@ pub(crate) fn editors(
         .collect())
 }
 
-/// The commits on the first-parent history of `until`, newest first, that are
-/// not reachable from `since` and touch `scope`. Release commits are skipped.
-pub(crate) fn commits(
-    context: &Context,
-    since: Option<&str>,
-    until: &str,
-    scope: &[String],
-) -> Result<Vec<Commit>> {
+/// The revision range of the commits reachable from `until` but not `since`,
+/// with both resolved to SHAs.
+pub(crate) fn range(context: &Context, since: Option<&str>, until: &str) -> Result<String> {
     let until = resolve(context, until)?;
-    let range = match since {
+    Ok(match since {
         Some(since) => format!("{}..{until}", resolve(context, since)?),
         None => until,
+    })
+}
+
+/// The commits whose `Breaking:` paragraphs a curated list in the `Unreleased`
+/// section of `path` supersedes: those on the first-parent history of `range`,
+/// which ends at `until`,
+/// newest first, up to and including the newest whose section body differs
+/// from its first parent's, line endings aside. None when no commit in the
+/// range changed it. A missing document, or one with no `Unreleased` section or
+/// several, has no body, so adding or removing the section is a change too.
+pub(crate) fn superseded(
+    context: &Context,
+    range: &str,
+    until: &str,
+    path: &str,
+) -> Result<Vec<String>> {
+    let path_spec = format!("./{path}");
+    // `--sparse` lists every commit, each with the document's name when it
+    // changes it; `--diff-merges=first-parent` compares a merge with its first
+    // parent only.
+    let log = || {
+        git_text(
+            context,
+            &[
+                "log",
+                "--first-parent",
+                "--sparse",
+                "--name-only",
+                "--no-renames",
+                "--diff-merges=first-parent",
+                "--format=format:%x1e%H",
+                "--end-of-options",
+                range,
+                "--",
+                &path_spec,
+            ],
+        )
+        .ok()
     };
+    let output = document_at(context, until, path)
+        .and_then(|_| log())
+        .ok_or_else(|| {
+            Error::new(format!(
+                "{path} has a curated Breaking changes list, but its history cannot be read at {until}: commit it, and give its path relative to the project root"
+            ))
+        })?;
+    let chain: Vec<(&str, bool)> = output
+        .split(RECORD)
+        .filter_map(|record| {
+            let mut lines = record.lines().filter(|line| !line.is_empty());
+            Some((lines.next()?, lines.next().is_some()))
+        })
+        .collect();
+    let body = |revision: &str| {
+        document_at(context, revision, path).and_then(|document| unreleased_body(&document))
+    };
+    let curation = chain
+        .iter()
+        .position(|(sha, changes)| *changes && body(sha) != body(&format!("{sha}^1")));
+    Ok(curation.map_or_else(Vec::new, |position| {
+        chain[position..]
+            .iter()
+            .map(|(sha, _)| (*sha).to_owned())
+            .collect()
+    }))
+}
+
+/// The best common ancestor of `base` and `head`.
+pub(crate) fn merge_base(context: &Context, base: &str, head: &str) -> Result<String> {
+    let output = git_text(context, &["merge-base", "--end-of-options", base, head])?;
+    Ok(output.trim().to_owned())
+}
+
+/// The commits on the first-parent history of `range`, newest first, that
+/// touch `scope`. Release commits are skipped.
+pub(crate) fn commits(context: &Context, range: &str, scope: &[String]) -> Result<Vec<Commit>> {
     let format = "--format=format:%H%x1f%s%x1f%(trailers:key=Release,valueonly)%x1f%b%x1e";
     let mut arguments = vec![
         "log",
@@ -134,7 +216,7 @@ pub(crate) fn commits(
         "--encoding=UTF-8",
         format,
         "--end-of-options",
-        &range,
+        range,
         "--",
     ];
     arguments.extend(scope.iter().map(String::as_str));
@@ -347,7 +429,7 @@ mod tests {
         git(&["commit", "--quiet", "--allow-empty", "--message", "Start."]);
         let registry = bake::Registry::discover().unwrap();
         let context = registry.context(directory.path());
-        assert!(changes(&context, "HEAD", "missing", "releases.md").is_err());
+        assert!(merge_base(&context, "HEAD", "missing").is_err());
         assert!(resolve(&context, "HEAD").unwrap().len() >= 40);
     }
 

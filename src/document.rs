@@ -126,6 +126,17 @@ impl Notes {
     /// Generate the notes for `commits`, newest first. Links follow GitHub's
     /// URL layout beneath `repository`; without one, subjects are kept verbatim.
     pub fn from_commits(commits: &[Commit], repository: Option<&str>) -> Self {
+        Self::superseding(commits, repository, |_| false)
+    }
+
+    /// Generate the notes for `commits` as [`Notes::from_commits`] does, but
+    /// without the breaking changes of the commits that `superseded` selects,
+    /// which a curated list replaces.
+    pub(crate) fn superseding(
+        commits: &[Commit],
+        repository: Option<&str>,
+        superseded: impl Fn(&Commit) -> bool,
+    ) -> Self {
         let repository = repository
             .map(|url| url.trim().trim_end_matches('/'))
             .map(|url| url.strip_suffix(".git").unwrap_or(url))
@@ -134,6 +145,9 @@ impl Notes {
         for commit in commits {
             let (text, link) = link(commit, repository);
             notes.entries.push(format!("{text}{link}"));
+            if superseded(commit) {
+                continue;
+            }
             for paragraph in breaking_paragraphs(&commit.body) {
                 notes.breaking.push(format!("{paragraph}{link}"));
             }
@@ -157,8 +171,7 @@ impl Notes {
     /// documents, so normalizing a release document leaves it unchanged. Lines
     /// end with `\n`, and an empty result means there is nothing to write.
     pub fn render(&self, kept: &str) -> String {
-        let kept = kept.replace("\r\n", "\n").replace('\r', "\n");
-        let (kept_breaking, kept_changes) = split_kept(&kept);
+        let (kept_breaking, kept_changes) = split_kept(&unix_line_endings(kept));
         // A single line break continues a kept list rather than starting a loose one.
         let join = |kept: &str, items: &[String]| {
             [kept.to_owned(), list(items)]
@@ -187,6 +200,121 @@ impl Notes {
 /// cannot be serialized as it is.
 pub(crate) fn normalize(markdown: &str) -> String {
     base_markdown::normalize_markdown(markdown).unwrap_or(markdown.to_owned())
+}
+
+fn unix_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Whether `kept`, the body of a `## Unreleased` section, has a curated
+/// **Breaking changes** list: something after a breaking changes lead-in, as
+/// [`Notes::render`] reads it.
+pub(crate) fn has_breaking_changes(kept: &str) -> bool {
+    !split_kept(&unix_line_endings(kept)).0.is_empty()
+}
+
+/// The byte offsets of the body of the document's one `Unreleased` section,
+/// from after its heading line to the next heading of the same or a higher
+/// level, or `None` when no heading, or more than one, says `Unreleased`.
+fn unreleased_section(document: &str, headings: &[Heading]) -> Option<Range<usize>> {
+    let heading = unique_heading(headings, "Unreleased").ok()?;
+    Some(heading.body_start..section_end(document, headings, heading))
+}
+
+/// The body of the document's one `Unreleased` section with its line endings
+/// made `\n`, or `None` when it has no such section or more than one.
+pub(crate) fn unreleased_body(document: &str) -> Option<String> {
+    unreleased_section(document, &headings(document)).map(|body| unix_line_endings(&document[body]))
+}
+
+/// Whether `body` has the shape a curated `## Unreleased` body may have, so
+/// that nothing in it can reach past its section or into the generated items
+/// that follow it: an optional `**Breaking changes**` lead-in and one bullet
+/// list, then an optional `**Changes**` lead-in, which must be there after a
+/// breaking changes list, and one bullet list. Each item is one paragraph
+/// without raw HTML.
+fn is_curated_shape(body: &str) -> bool {
+    let body = unix_line_endings(body);
+    let document = Document::parse(&body, &ParseOptions::default())
+        .expect("the built-in Markdown parser produces a valid document");
+    let kind = |id: NodeId| &document.node(id).unwrap().kind;
+    let blocks = |id: NodeId| {
+        document
+            .children(id)
+            .filter(|child| !matches!(kind(*child), EventKind::Separator { .. }))
+            .collect::<Vec<_>>()
+    };
+    let has_html = |id: NodeId| {
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            if matches!(kind(id), EventKind::Html { .. }) {
+                return true;
+            }
+            pending.extend(document.children(id));
+        }
+        false
+    };
+    let source = |id: NodeId| &body[document.node(id).unwrap().span.clone()];
+    // `-` bullets, as the generated items use, so that they continue the list.
+    let is_list = |id: NodeId| {
+        matches!(kind(id), EventKind::Start(Tag::List { start: None, .. }))
+            && source(id).starts_with('-')
+            && blocks(id).into_iter().all(|item| {
+                let content = blocks(item);
+                content.len() == 1
+                    && matches!(kind(content[0]), EventKind::Start(Tag::Paragraph { .. }))
+                    && !has_html(content[0])
+            })
+    };
+    let lead_in = |id: NodeId| {
+        let paragraph = matches!(kind(id), EventKind::Start(Tag::Paragraph { .. }));
+        [BREAKING_LEAD_IN, CHANGES_LEAD_IN]
+            .iter()
+            .position(|lead_in| paragraph && source(id).trim() == *lead_in)
+    };
+    let shape: Option<String> = blocks(document.root())
+        .into_iter()
+        .map(|block| match lead_in(block) {
+            Some(0) => Some('B'),
+            Some(_) => Some('C'),
+            None => is_list(block).then_some('L'),
+        })
+        .collect();
+    matches!(shape.as_deref(), Some("" | "L" | "BL" | "CL" | "BLCL"))
+}
+
+/// Whether `after` differs from `before` only in the body of their one
+/// `Unreleased` section, or only by adding that section, `## Unreleased` on a
+/// line of its own after any blank lines, where a release would go: just
+/// before the first `##` heading, or at the end. Every other byte is unchanged, the document keeps
+/// its line endings, and the new body has the curated shape.
+pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
+    let (old, new) = (headings(before), headings(after));
+    let Some(new_body) = unreleased_section(after, &new) else {
+        return false;
+    };
+    let ending = line_ending(before);
+    let unchanged = match unreleased_section(before, &old) {
+        Some(old_body) => {
+            before[..old_body.start] == after[..new_body.start]
+                && before[old_body.end..] == after[new_body.end..]
+        }
+        None => {
+            let start = old
+                .iter()
+                .find(|heading| heading.level == 2)
+                .map_or(before.len(), |heading| heading.start);
+            // Blank lines may separate the heading from what comes before it.
+            let added = after[..new_body.start]
+                .strip_prefix(&before[..start])
+                .and_then(|added| added.strip_suffix(&format!("## Unreleased{ending}")))
+                .is_some_and(|blank| blank.split(ending).all(str::is_empty));
+            old.iter().all(|heading| heading.title != "Unreleased")
+                && added
+                && before[start..] == after[new_body.end..]
+        }
+    };
+    unchanged && ending == line_ending(after) && is_curated_shape(&after[new_body])
 }
 
 const BREAKING_LEAD_IN: &str = "**Breaking changes**";
@@ -285,7 +413,7 @@ const MARKER: &str = "Breaking:";
 /// Every body paragraph that begins `Breaking:`, in any case, its lines joined
 /// with spaces and the marker removed.
 fn breaking_paragraphs(body: &str) -> Vec<String> {
-    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let body = unix_line_endings(body);
     let mut paragraphs = Vec::new();
     let mut lines: Vec<&str> = Vec::new();
     for line in body.split('\n').chain([""]) {
@@ -640,6 +768,208 @@ mod tests {
         assert_eq!(
             Notes::default().render(&format!("**Breaking changes**\n\n{nested}")),
             format!("**Breaking changes**\n\n{nested}")
+        );
+    }
+
+    #[test]
+    fn allows_changes_to_the_unreleased_body_only() {
+        let document = "# Releases\n\n## Unreleased\n\n- Kept.\n\n## v0.1.0\n\n- First.\n";
+        let with = |body: &str| document.replace("- Kept.\n", body);
+        for ending in ["\n", "\r\n", "\r"] {
+            let before = document.replace('\n', ending);
+            let allowed = [
+                "- Kept.\n- More, with `code`, *emphasis* and [a link](https://example.com).\n",
+                "**Breaking changes**\n\n- Curated.\n\n**Changes**\n\n- Kept.\n",
+                "**Breaking changes**\n\n- Curated.\n",
+                "**Changes**\n\n- Kept.\n",
+                "- Loose.\n\n- List.\n",
+                "- Lazy\ncontinuation.\n",
+                "",
+            ];
+            for body in allowed {
+                let after = with(body).replace('\n', ending);
+                assert!(changes_only_unreleased(&before, &after), "{body:?}");
+            }
+            let denied = [
+                // The heading is renamed, retitled, relevelled or removed.
+                document.replace("## Unreleased", "## Unreleased changes"),
+                document.replace("## Unreleased", "## v0.2.0"),
+                document.replace("## Unreleased", "## **Unreleased**"),
+                document.replace("## Unreleased", "### Unreleased"),
+                document.replace("## Unreleased", "## Unreleased ##"),
+                document.replace("## Unreleased\n\n", ""),
+                // Any change before or after the section.
+                document.replace("# Releases", "# Release notes"),
+                document.replace("- First.", "- First, edited."),
+                with("- Changed.\n").replace("- First.", "- Edited."),
+                format!("{document}\n"),
+                format!("Intro.\n\n{document}"),
+                // A body of any other shape.
+                with("Prose.\n"),
+                with("**Breaking changes**\n"),
+                with("**Breaking changes**\n\n- Curated.\n\n- Kept.\n\n**Changes**\n\nProse.\n"),
+                with("- Kept.\n\n**Breaking changes**\n\n- Curated.\n"),
+                with("**Changes**\n\n- Kept.\n\n**Breaking changes**\n\n- Curated.\n"),
+                with("**Breaking changes**\n\n- A.\n\n**Breaking changes**\n\n- B.\n"),
+                with("**Breaking changes:**\n\n- Curated.\n"),
+                with("### Breaking changes\n\n- Curated.\n"),
+                with("1. Ordered.\n"),
+                with("* Starred.\n* Again.\n"),
+                with("+ Plussed.\n"),
+                with("    **Breaking changes**\n\n- Curated.\n"),
+                with("\t**Changes**\n\n- Kept.\n"),
+                with("- Kept.\n  - Nested.\n"),
+                with("- Kept.\n\n  More.\n"),
+                with("- Kept.\n\n## Unreleased\n\n- Again.\n"),
+                with("- Kept.\n\n### Detail\n"),
+                with("- Kept.\n\nMigration notes below\n---\n"),
+                with("- Kept.\n---\n"),
+                with("    ### v0.1.0\n"),
+                with("- Kept.\n\n[docs]: https://example.com\n"),
+                with("- Kept.\n\n[^1]: A note.\n"),
+                with("- Kept.\n\n<!--\n"),
+                with("- Kept.\n\n<details>\n"),
+                with("- <details>\n"),
+                with("- Kept <span>inline</span>.\n"),
+                with("- Kept.\n\n```\n## Fenced\n```\n"),
+                with("```\n"),
+                with("> Quoted.\n"),
+            ];
+            for after in denied {
+                let after = after.replace('\n', ending);
+                assert!(!changes_only_unreleased(&before, &after), "{after:?}");
+            }
+            // Line endings may change within the body, but not the document's.
+            let mixed = before.replacen(&format!("- Kept.{ending}"), "- Kept.\n", 1);
+            assert!(changes_only_unreleased(&before, &mixed));
+            let mixed = before.replacen(&format!("- Kept.{ending}"), "- Kept.\r\n", 1);
+            assert_eq!(changes_only_unreleased(&before, &mixed), ending == "\r\n");
+            if ending != "\n" {
+                assert!(!changes_only_unreleased(&before, document));
+            }
+        }
+    }
+
+    #[test]
+    fn allows_adding_the_unreleased_section_where_a_release_would_go() {
+        for ending in ["\n", "\r\n"] {
+            let released =
+                "# Releases\n\nIntro.\n\n## v0.2.0\n\n- Second.\n\n## v0.1.0\n\n- First.\n";
+            let before = released.replace('\n', ending);
+            let add = |section: &str| {
+                released
+                    .replacen("## v0.2.0", &format!("{section}## v0.2.0"), 1)
+                    .replace('\n', ending)
+            };
+            for section in [
+                "## Unreleased\n\n**Breaking changes**\n\n- Curated.\n\n",
+                "## Unreleased\n\n",
+                "## Unreleased\n",
+            ] {
+                assert!(
+                    changes_only_unreleased(&before, &add(section)),
+                    "{section:?}"
+                );
+            }
+            for after in [
+                add("## Unreleased\n\nProse.\n\n"),
+                add("### Unreleased\n\n- A.\n\n"),
+                add("## Unreleased ##\n\n- A.\n\n"),
+                add("##  Unreleased\n\n- A.\n\n"),
+                add("## Unreleased\n\n- A.\n\n## Unreleased\n\n- B.\n\n"),
+                add("## Unreleased\n\n- A.\n\n").replace("- First.", "- Edited."),
+                add("## Unreleased\n\n- A.\n\n").replace("Intro.", "Edited."),
+                released
+                    .replacen("## v0.1.0", "## Unreleased\n\n- A.\n\n## v0.1.0", 1)
+                    .replace('\n', ending),
+                released
+                    .replacen("Intro.", "## Unreleased\n\n- A.\n\nIntro.", 1)
+                    .replace('\n', ending),
+                format!("{before}{ending}## Unreleased{ending}{ending}- A.{ending}"),
+                add("## Unreleased\n\n- A.\n\n")
+                    .replace(ending, if ending == "\n" { "\r\n" } else { "\n" }),
+            ] {
+                assert!(!changes_only_unreleased(&before, &after), "{after:?}");
+            }
+        }
+        // Without a release yet, the section goes at the end.
+        let fresh = "# Releases\n";
+        assert!(changes_only_unreleased(
+            fresh,
+            "# Releases\n## Unreleased\n\n- A.\n"
+        ));
+        for after in [
+            "# Releases\n\n## Unreleased\n\n- A.\n",
+            "# Releases\n\n\n## Unreleased\n",
+        ] {
+            assert!(changes_only_unreleased(fresh, after), "{after:?}");
+        }
+        for after in [
+            "# Releases\nText.\n## Unreleased\n\n- A.\n",
+            "# Releases\n \n## Unreleased\n",
+            "# Releases\n## Unreleased\n\n- A.\n\nProse.\n",
+        ] {
+            assert!(!changes_only_unreleased(fresh, after), "{after:?}");
+        }
+        // Both documents need exactly one `Unreleased` heading, and a document
+        // that already has more than one cannot gain another.
+        let twice = "## Unreleased\n\n- A.\n\n## Unreleased\n\n- B.\n";
+        let released = "# Releases\n\n## v0.1.0\n\n- First.\n";
+        assert!(!changes_only_unreleased(twice, twice));
+        assert!(!changes_only_unreleased(
+            twice,
+            &format!("## Unreleased\n\n{twice}")
+        ));
+        assert!(!changes_only_unreleased(released, released));
+        let added = "# Releases\n\n## Unreleased\n\n- New.\n\n## v0.1.0\n\n- First.\n";
+        assert!(changes_only_unreleased(released, added));
+        assert!(!changes_only_unreleased(added, released));
+    }
+
+    #[test]
+    fn compares_unreleased_bodies_without_line_endings() {
+        let body = |document: &str| unreleased_body(document);
+        assert_eq!(
+            body("## Unreleased\r\n\r\n- A.\r\n\r\n## v1\r\n"),
+            Some("\n- A.\n\n".to_owned())
+        );
+        assert_eq!(body("## Unreleased\r- A.\r"), Some("- A.\n".to_owned()));
+        assert_eq!(body("## v1\n"), None);
+        assert_eq!(body("## Unreleased\n## Unreleased\n"), None);
+    }
+
+    #[test]
+    fn finds_a_curated_breaking_changes_list() {
+        for kept in [
+            "**Breaking changes**\n\n- Curated.\n",
+            "\r\n### Breaking changes:\r\n\r\n- Curated.\r\n",
+            "- Old.\n\n**Breaking changes**\n\n- Curated.\n\n**Changes**\n\n- Old.\n",
+        ] {
+            assert!(has_breaking_changes(kept), "{kept:?}");
+        }
+        for kept in [
+            "",
+            "- Old.\n",
+            "**Breaking changes**\n",
+            "**Breaking changes**\n\n**Changes**\n\n- Old.\n",
+            "- **Breaking changes**\n\n  - Nested.\n",
+        ] {
+            assert!(!has_breaking_changes(kept), "{kept:?}");
+        }
+    }
+
+    #[test]
+    fn leaves_out_the_breaking_changes_of_superseded_commits() {
+        let commits = [
+            commit("2", "Later. (#2)", "Breaking: Later break."),
+            commit("1", "Earlier. (#1)", "Breaking: Earlier break."),
+        ];
+        let notes = Notes::superseding(&commits, None, |commit| commit.sha == "1");
+        assert_eq!(notes.breaking, ["Later break. (#2)"]);
+        assert_eq!(notes.entries, ["Later. (#2)", "Earlier. (#1)"]);
+        assert_eq!(
+            notes.render("**Breaking changes**\n\n- Curated.\n"),
+            "**Breaking changes**\n\n- Curated.\n- Later break. (#2)\n\n**Changes**\n\n- Later. (#2)\n- Earlier. (#1)\n"
         );
     }
 

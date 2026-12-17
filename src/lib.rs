@@ -17,7 +17,7 @@ pub use document::{Commit, Notes, extract_notes, insert_notes, render_section};
 use bake::{Context, Error, Result, Value};
 use history::Version;
 use project::Project;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::fs::{File, Permissions};
 use std::io::{self, Write};
@@ -95,16 +95,26 @@ struct Options {
 struct Generated {
     since: Option<String>,
     commits: Vec<Commit>,
+    /// The commits whose `Breaking:` paragraphs the curated list replaces.
+    superseded: HashSet<String>,
     notes: Notes,
 }
 
 /// Generate the notes for the first-parent history of `until` since the previous
 /// release tag, which must be below `version` when the version is semantic.
+///
+/// When the `## Unreleased` section of `document`, the release document at
+/// `path` as of `until`, has a curated **Breaking changes** list, that list
+/// replaces the `Breaking:` paragraphs of every commit in the range up to and
+/// including the newest one that changed the section's body, which
+/// [`history::superseded`] finds; paragraphs of later commits still follow it.
 fn generate(
     context: &Context,
     version: Option<&str>,
     until: &str,
     options: Options,
+    document: &str,
+    path: &str,
 ) -> Result<Generated> {
     let project = Project::read(context.root())?;
     let since = match options.since {
@@ -119,12 +129,24 @@ fn generate(
     let mut excluded = project.notes_exclude;
     excluded.extend(options.exclude);
     let pathspec = history::pathspec(&options.scope, &excluded);
-    let commits = history::commits(context, since.as_deref(), until, &pathspec)?;
+    let range = history::range(context, since.as_deref(), until)?;
+    let commits = history::commits(context, &range, &pathspec)?;
+    let kept = extract_notes(document, "Unreleased").unwrap_or_default();
+    let superseded: HashSet<String> = if document::has_breaking_changes(kept) {
+        history::superseded(context, &range, until, path)?
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let repository = options.repository.or(project.repository);
-    let notes = Notes::from_commits(&commits, repository.as_deref());
+    let notes = Notes::superseding(&commits, repository.as_deref(), |commit| {
+        superseded.contains(&commit.sha)
+    });
     Ok(Generated {
         since,
         commits,
+        superseded,
         notes,
     })
 }
@@ -139,6 +161,13 @@ impl Generated {
         }
         Ok(self)
     }
+}
+
+/// The path of the release document for Git: relative to the project root,
+/// where an absolute path inside it is made relative.
+fn history_path(context: &Context, path: &Path) -> String {
+    let path = path.strip_prefix(context.root()).unwrap_or(path);
+    path.to_string_lossy().into_owned()
 }
 
 fn read_document(path: &Path) -> Result<String> {
@@ -167,7 +196,7 @@ pub fn notes(
     #[bake(help = "Repository URL for links; by default, the manifest's `repository`.")]
     repository: Option<String>,
 ) -> Result<String> {
-    let document = read_document(&context.root().join(path))?;
+    let document = read_document(&context.root().join(&path))?;
     if version == "Unreleased" {
         let options = Options {
             since,
@@ -175,7 +204,8 @@ pub fn notes(
             exclude,
             repository,
         };
-        let generated = generate(context, None, "HEAD", options)?;
+        let path = history_path(context, &path);
+        let generated = generate(context, None, "HEAD", options, &document, &path)?;
         let kept = extract_notes(&document, "Unreleased").unwrap_or_default();
         return Ok(generated.notes.render(kept));
     }
@@ -199,6 +229,7 @@ pub fn update(
     #[bake(help = "Repository URL for links; by default, the manifest's `repository`.")]
     repository: Option<String>,
 ) -> Result<()> {
+    let relative = history_path(context, &path);
     let path = context.root().join(path).canonicalize()?;
     let document = fs::read_to_string(&path)?;
     let options = Options {
@@ -207,14 +238,24 @@ pub fn update(
         exclude,
         repository,
     };
-    let generated = generate(context, Some(&version), "HEAD", options)?.require_commits()?;
+    let generated = generate(
+        context,
+        Some(&version),
+        "HEAD",
+        options,
+        &document,
+        &relative,
+    )?
+    .require_commits()?;
     let updated = insert_notes(&document, &version, &generated.notes)?;
     let directory = path.parent().unwrap_or(path.as_path());
     update_file_with(directory, &path, &updated, &mut SystemUpdateIo)
 }
 
 /// List the commits that the next release's notes would describe, newest first.
-/// An empty list means there is nothing to release.
+/// An empty list means there is nothing to release. A commit whose `Breaking:`
+/// paragraphs the curated **Breaking changes** list in the `## Unreleased`
+/// section of `releases.md` replaces is marked `breaking_superseded`.
 #[bake::task]
 pub fn pending(
     context: &mut Context,
@@ -231,11 +272,22 @@ pub fn pending(
         exclude,
         repository: None,
     };
-    let generated = generate(context, None, "HEAD", options)?;
-    let commits: Vec<BTreeMap<&str, &str>> = generated
+    let path = "releases.md";
+    let document = fs::read_to_string(context.root().join(path)).unwrap_or_default();
+    let generated = generate(context, None, "HEAD", options, &document, path)?;
+    let commits: Vec<BTreeMap<&str, Value>> = generated
         .commits
         .iter()
-        .map(|commit| BTreeMap::from([("sha", commit.sha.as_str()), ("subject", &commit.subject)]))
+        .map(|commit| {
+            let mut entry = BTreeMap::from([
+                ("sha", Value::from(commit.sha.as_str())),
+                ("subject", Value::from(commit.subject.as_str())),
+            ]);
+            if generated.superseded.contains(&commit.sha) {
+                entry.insert("breaking_superseded", Value::from(true));
+            }
+            entry
+        })
         .collect();
     bake::value(commits)
 }
@@ -276,7 +328,7 @@ pub fn verify(
     #[bake(help = "Repository URL for links; by default, the manifest's `repository`.")]
     repository: Option<String>,
 ) -> Result<Value> {
-    let path = path.to_string_lossy();
+    let path = history_path(context, &path);
     let sha = history::resolve(context, &sha)?;
     let parent = history::resolve(context, &format!("{sha}^1"))?;
     let options = Options {
@@ -285,12 +337,10 @@ pub fn verify(
         exclude,
         repository,
     };
-    let generated = generate(context, Some(&version), &parent, options)?.require_commits()?;
-    let regenerated = insert_notes(
-        &history::file_at(context, &parent, &path)?,
-        &version,
-        &generated.notes,
-    )?;
+    let document = history::file_at(context, &parent, &path)?;
+    let generated =
+        generate(context, Some(&version), &parent, options, &document, &path)?.require_commits()?;
+    let regenerated = insert_notes(&document, &version, &generated.notes)?;
     let committed = history::file_at(context, &sha, &path)?;
     let expected = extract_notes(&regenerated, &version)
         .unwrap_or_default()
@@ -315,18 +365,34 @@ pub fn verify(
 fn writes_generated_notes(context: &Context, sha: &str, version: &str, path: &str) -> bool {
     let parent = format!("{sha}^1");
     let expected = history::file_at(context, &parent, path).and_then(|document| {
-        let generated = generate(context, Some(version), &parent, Options::default())?;
+        let options = Options::default();
+        let generated = generate(context, Some(version), &parent, options, &document, path)?;
         insert_notes(&document, version, &generated.require_commits()?.notes)
     });
     let committed = history::file_at(context, sha, path);
     matches!((expected, committed), (Ok(expected), Ok(committed)) if expected.lines().eq(committed.lines()))
 }
 
+/// Whether the document `after` differs from `before` only in the body of its
+/// one `## Unreleased` section, as a pull request may change it to curate it.
+/// A missing document, or one that is not UTF-8, is never a curation.
+fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
+    matches!((before, after), (Some(before), Some(after)) if document::changes_only_unreleased(before, after))
+}
+
 /// Fail when `head` changes the release document since its merge base with
-/// `base` and any commit making the change, merges aside, is not a release
-/// commit, since release notes are generated from Git history. A release commit
-/// carries a `Release: VERSION` trailer and writes exactly the notes generated
-/// for `VERSION` from its first parent's history, so a trailer alone, which any
+/// `base` in any way but a release commit or a curation of its
+/// `## Unreleased` section, since release notes are generated from Git history.
+/// Every commit that changes the document, merges aside, must be a release
+/// commit or, relative to its first parent, change only that section's body or
+/// add the section where a release would go, keeping the document's other
+/// bytes, line endings and mode, with a body of the curated shape: optional
+/// `**Breaking changes**` and `**Changes**` lead-ins, each followed by one
+/// `-` bullet list of single-paragraph items without raw HTML. Unless a release
+/// commit is among them, the change as a whole must be such a curation too,
+/// which catches an edit made in a merge. A release commit carries a
+/// `Release: VERSION` trailer and writes exactly the notes generated for
+/// `VERSION` from its first parent's history, so a trailer alone, which any
 /// commit message or pull request description can carry, is not enough. `head`
 /// may be GitHub's pull request or merge queue merge commit, or the new tip of
 /// a branch after a push, with `base` the tip before it.
@@ -341,22 +407,38 @@ pub fn check(
     #[bake(default = "releases.md")] path: PathBuf,
 ) -> Result<Value> {
     if base.is_empty() || base.bytes().all(|byte| byte == b'0') {
-        return bake::value(BTreeMap::from([("changed", false), ("release", false)]));
+        return bake::value(BTreeMap::from([
+            ("changed", false),
+            ("curated", false),
+            ("release", false),
+        ]));
     }
-    let path = path.to_string_lossy();
+    let path = history_path(context, &path);
     let base = history::resolve(context, &base)?;
     let head = history::resolve(context, &head)?;
+    let merge_base = history::merge_base(context, &base, &head)?;
     let editors = history::editors(context, &base, &head, &path)?;
-    let changed = history::changes(context, &base, &head, &path)?;
-    let edits: Vec<(&str, bool)> = editors
-        .iter()
-        .filter(|(sha, release)| {
-            release.is_empty() || !writes_generated_notes(context, sha, release, &path)
-        })
-        .map(|(sha, release)| (sha.get(..12).unwrap_or(sha), !release.is_empty()))
-        .collect();
-    let release = changed && edits.is_empty() && !editors.is_empty();
-    if changed && !release {
+    let entry = |revision: &str| history::entry_at(context, revision, &path);
+    let mode =
+        |revision: &str| entry(revision).map(|entry| entry.split(' ').next().map(str::to_owned));
+    let document = |revision: &str| history::document_at(context, revision, &path);
+    let curates = |before: &str, after: &str| {
+        mode(before) == mode(after) && curates_unreleased(&document(before), &document(after))
+    };
+    let changed = entry(&merge_base) != entry(&head);
+    let (mut releases, mut edits) = (0, Vec::new());
+    for (sha, release) in &editors {
+        if curates(&format!("{sha}^1"), sha) {
+            continue;
+        }
+        if !release.is_empty() && writes_generated_notes(context, sha, release, &path) {
+            releases += 1;
+        } else {
+            edits.push((sha.get(..12).unwrap_or(sha), !release.is_empty()));
+        }
+    }
+    let confined = releases > 0 || curates(&merge_base, &head);
+    if changed && (!edits.is_empty() || !confined) {
         let commits = if edits.is_empty() {
             "a merge".to_owned()
         } else {
@@ -369,10 +451,14 @@ pub fn check(
             ""
         };
         return Err(Error::new(format!(
-            "{path} is generated from Git history when a release is prepared, so pull requests do not edit it, but {commits} does: revert the change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
+            "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section just before the first `##` heading or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one `-` bullet list, then an optional `**Changes**` lead-in and one `-` bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
         )));
     }
-    bake::value(BTreeMap::from([("changed", changed), ("release", release)]))
+    bake::value(BTreeMap::from([
+        ("changed", changed),
+        ("curated", changed && releases == 0),
+        ("release", changed && releases > 0),
+    ]))
 }
 
 #[cfg(test)]
