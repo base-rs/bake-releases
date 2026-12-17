@@ -376,8 +376,8 @@ fn writes_generated_notes(context: &Context, sha: &str, version: &str, path: &st
 /// Whether the document `after` differs from `before` only in the body of its
 /// one `## Unreleased` section, as a pull request may change it to curate it.
 /// A missing document, or one that is not UTF-8, is never a curation.
-fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
-    matches!((before, after), (Some(before), Some(after)) if document::changes_only_unreleased(before, after))
+fn curates_unreleased(before: &Option<String>, after: &Option<String>, tag_prefix: &str) -> bool {
+    matches!((before, after), (Some(before), Some(after)) if document::changes_only_unreleased(before, after, tag_prefix))
 }
 
 /// Fail when `head` changes the release document since its merge base with
@@ -390,7 +390,7 @@ fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
 /// must stay as it is, exactly once, and the document must keep its line
 /// endings and mode; the body, as the release writes it, must keep the
 /// generated items in its lists and may have no heading of level 2 or higher,
-/// none that names a version and none that repeats a title. A release commit carries a
+/// none titled as a release would be and none that repeats a title. A release commit carries a
 /// `Release: VERSION` trailer and writes exactly the notes generated for
 /// `VERSION` from its first parent's history, so a trailer alone, which any
 /// commit message or pull request description can carry, is not enough. `head`
@@ -422,8 +422,12 @@ pub fn check(
     let mode =
         |revision: &str| entry(revision).map(|entry| entry.split(' ').next().map(str::to_owned));
     let document = |revision: &str| history::document_at(context, revision, &path);
+    let tag_prefix = Project::read(context.root())
+        .map(|project| project.tag_prefix)
+        .unwrap_or_else(|_| "v".to_owned());
     let curates = |before: &str, after: &str| {
-        mode(before) == mode(after) && curates_unreleased(&document(before), &document(after))
+        mode(before) == mode(after)
+            && curates_unreleased(&document(before), &document(after), &tag_prefix)
     };
     let changed = entry(&merge_base) != entry(&head);
     let (mut releases, mut edits) = (0, Vec::new());
@@ -451,7 +455,7 @@ pub fn check(
             ""
         };
         return Err(Error::new(format!(
-            "{path} is generated from Git history when a release is prepared, so a pull request may change only the body of its `## Unreleased` section, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
+            "{path} is generated from Git history when a release is prepared, so a pull request may change only the body of its `## Unreleased` section, keeping the document's line endings and leaving a body whose release keeps the generated items in its lists and has no heading of level 2 or higher, titled as a release, or repeating a title, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
         )));
     }
     bake::value(BTreeMap::from([

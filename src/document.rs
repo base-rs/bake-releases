@@ -231,32 +231,43 @@ pub(crate) fn unreleased_body(document: &str) -> Option<String> {
 /// Generated text that a curated body must leave as list items.
 const PROBES: [&str; 2] = ["bakereleasesprobebreaking", "bakereleasesprobechange"];
 
-/// Whether each of the [`PROBES`] is the whole text of an item of a
-/// document-level list in `rendered`.
+/// Whether the generated [`PROBES`] in `rendered` are still where the release
+/// writes generated items: the breaking probe is the last item of the list just
+/// before the first `Changes` paragraph, the changes lead-in, and the change
+/// probe is the last item of the list that ends the document. A probe the body
+/// wrote itself elsewhere does not count.
 fn probes_are_items(rendered: &str) -> bool {
     let document = Document::parse(rendered, &ParseOptions::default())
         .expect("the built-in Markdown parser produces a valid document");
-    let items: Vec<String> = document
+    let kind = |id: NodeId| &document.node(id).unwrap().kind;
+    let blocks: Vec<NodeId> = document
         .children(document.root())
-        .filter(|id| {
-            matches!(
-                document.node(*id).unwrap().kind,
-                EventKind::Start(Tag::List { .. })
-            )
-        })
-        .flat_map(|list| document.children(list).collect::<Vec<_>>())
-        .map(|item| document.text_content(item).trim().to_owned())
+        .filter(|id| !matches!(kind(*id), EventKind::Separator { .. }))
         .collect();
-    PROBES
-        .iter()
-        .all(|probe| items.iter().any(|item| item == probe))
+    let ends_with = |block: Option<&NodeId>, probe: &str| {
+        block.is_some_and(|list| {
+            matches!(kind(*list), EventKind::Start(Tag::List { .. }))
+                && document
+                    .children(*list)
+                    .last()
+                    .is_some_and(|item| document.text_content(item).trim() == probe)
+        })
+    };
+    let changes = blocks.iter().position(|id| {
+        matches!(kind(*id), EventKind::Start(Tag::Paragraph { .. }))
+            && document.text_content(*id) == "Changes"
+    });
+    changes.is_some_and(|index| ends_with(blocks.get(index.wrapping_sub(1)), PROBES[0]))
+        && ends_with(blocks.last(), PROBES[1])
 }
 
-/// Whether a heading title names a version: from its first digit on, it is a
-/// semantic version, as in `v0.3.0` or `base-v1.0.0-rc.1`.
-fn names_a_version(title: &str) -> bool {
-    let version = title.trim_start_matches(|character: char| !character.is_ascii_digit());
-    Version::parse(version).is_some()
+/// Whether a heading title names a release: it is the tag prefix followed by a
+/// semantic version, as `releases:update` titles a release's section.
+fn names_a_version(title: &str, tag_prefix: &str) -> bool {
+    title
+        .strip_prefix(tag_prefix)
+        .and_then(Version::parse)
+        .is_some()
 }
 
 /// Whether `after` differs from `before` only in the body of their one
@@ -267,9 +278,9 @@ fn names_a_version(title: &str) -> bool {
 /// turns setext and indented headings into ATX ones: the generated breaking
 /// changes and changes must still be items of its lists, and it may have no
 /// heading of level 2 or higher, which would end the release's section, none
-/// that names a version, and none that says `Unreleased` or repeats a title,
-/// which would make a heading ambiguous.
-pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
+/// titled as a release with `tag_prefix` would be, and none that says
+/// `Unreleased` or repeats a title, which would make a heading ambiguous.
+pub(crate) fn changes_only_unreleased(before: &str, after: &str, tag_prefix: &str) -> bool {
     let (old, new) = (headings(before), headings(after));
     let (Some(old_body), Some(new_body)) = (
         unreleased_section(before, &old),
@@ -291,7 +302,7 @@ pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
     let misplaced = released.iter().any(|heading| {
         let repeated = titles.contains(&heading.title.as_str());
         titles.push(&heading.title);
-        heading.level <= 2 || repeated || names_a_version(&heading.title)
+        heading.level <= 2 || repeated || names_a_version(&heading.title, tag_prefix)
     });
     before[..old_body.start] == after[..new_body.start]
         && before[old_body.end..] == after[new_body.end..]
@@ -767,6 +778,8 @@ mod tests {
                 "   ### Detail\n\nText.\n\n#### More\n",
                 "<details>\n\nClosed.\n\n</details>\n\n- Kept.\n",
                 "### Version 2 of the API\n",
+                "### Migrating from v0.1.0\n\n### Upgrading to 2.0.0\n",
+                "### http2-v0.3.0\n",
                 "- Kept.\n\n<!-- A comment. -->\n",
                 "- Kept.\n\n```\n## Fenced\n```\n",
             ];
@@ -774,7 +787,7 @@ mod tests {
                 let after =
                     format!("# Releases\n\n## Unreleased\n\n{body}\n## v0.1.0\n\n- First.\n")
                         .replace('\n', ending);
-                assert!(changes_only_unreleased(&before, &after), "{body:?}");
+                assert!(changes_only_unreleased(&before, &after, "v"), "{body:?}");
             }
             let denied = [
                 // The heading is renamed, retitled, relevelled or removed.
@@ -800,7 +813,15 @@ mod tests {
                 document.replace("- Kept.", "Detail\n------"),
                 // A heading that names a version, even one not yet released.
                 document.replace("- Kept.", "- Kept.\n\n### v0.3.0\n\n- Plan."),
-                document.replace("- Kept.", "- Kept.\n\n### Moving to base-v1.0.0-rc.1"),
+                // Probes the body writes itself do not hide an open block.
+                document.replace(
+                    "- Kept.",
+                    "**Breaking changes**\n\n- Curated.\n- bakereleasesprobebreaking\n- bakereleasesprobechange\n\n<details>",
+                ),
+                document.replace(
+                    "- Kept.",
+                    "- Kept.\n- bakereleasesprobechange\n\n<details>",
+                ),
                 // A block left open that would take in the generated items.
                 document.replace("- Kept.", "- Kept.\n\n<!--"),
                 document.replace("- Kept.", "**Breaking changes**\n\n- Curated.\n\n<details>"),
@@ -822,15 +843,18 @@ mod tests {
             ];
             for after in denied {
                 let after = after.replace('\n', ending);
-                assert!(!changes_only_unreleased(&before, &after), "{after:?}");
+                assert!(!changes_only_unreleased(&before, &after, "v"), "{after:?}");
             }
             // Line endings may change within the body, but not the document's.
             let mixed = before.replacen(&format!("- Kept.{ending}"), "- Kept.\n", 1);
-            assert!(changes_only_unreleased(&before, &mixed));
+            assert!(changes_only_unreleased(&before, &mixed, "v"));
             let mixed = before.replacen(&format!("- Kept.{ending}"), "- Kept.\r\n", 1);
-            assert_eq!(changes_only_unreleased(&before, &mixed), ending == "\r\n");
+            assert_eq!(
+                changes_only_unreleased(&before, &mixed, "v"),
+                ending == "\r\n"
+            );
             if ending != "\n" {
-                assert!(!changes_only_unreleased(&before, document));
+                assert!(!changes_only_unreleased(&before, document, "v"));
             }
         }
         // A last section left open would take in the generated items too.
@@ -840,20 +864,26 @@ mod tests {
                 "- Kept.",
                 &format!("**Breaking changes**\n\n- Curated.\n\n{body}"),
             );
-            assert!(!changes_only_unreleased(last, &after), "{body:?}");
+            assert!(!changes_only_unreleased(last, &after, "v"), "{body:?}");
         }
         assert!(changes_only_unreleased(
             last,
-            &last.replace("- Kept.", "- Changed.")
+            &last.replace("- Kept.", "- Changed."),
+            "v"
         ));
+        // A release title is the tag prefix and a version, whatever the prefix.
+        let prefixed = "# Releases\n\n## Unreleased\n\n- Kept.\n\n## http2-v0.1.0\n";
+        let planned = prefixed.replace("- Kept.", "### http2-v0.3.0");
+        assert!(changes_only_unreleased(prefixed, &planned, "v"));
+        assert!(!changes_only_unreleased(prefixed, &planned, "http2-v"));
         // Both documents need exactly one `Unreleased` heading.
         let released = "# Releases\n\n## v0.1.0\n\n- First.\n";
         let added = "# Releases\n\n## Unreleased\n\n- New.\n\n## v0.1.0\n\n- First.\n";
         let twice = "## Unreleased\n\n- A.\n\n## Unreleased\n\n- B.\n";
-        assert!(!changes_only_unreleased(released, added));
-        assert!(!changes_only_unreleased(added, released));
-        assert!(!changes_only_unreleased(twice, twice));
-        assert!(!changes_only_unreleased(released, released));
+        assert!(!changes_only_unreleased(released, added, "v"));
+        assert!(!changes_only_unreleased(added, released, "v"));
+        assert!(!changes_only_unreleased(twice, twice, "v"));
+        assert!(!changes_only_unreleased(released, released, "v"));
     }
 
     #[test]
