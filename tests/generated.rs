@@ -504,13 +504,13 @@ fn checks_that_only_release_commits_edit_the_document() {
     for base in ["", "0000000000000000000000000000000000000000"] {
         assert_eq!(
             fixture.call("releases:check", &[base]).unwrap(),
-            serde_json::json!({"changed": false, "release": false})
+            serde_json::json!({"changed": false, "curated": false, "release": false})
         );
     }
     fixture.commit(&[("src/new.rs", "// New.\n")], "Add a feature. (#9)");
     assert_eq!(
         fixture.call("releases:check", &[&base]).unwrap(),
-        serde_json::json!({"changed": false, "release": false})
+        serde_json::json!({"changed": false, "curated": false, "release": false})
     );
     let edited = format!("{RELEASES}- By hand.\n");
     fixture.commit(&[("releases.md", &edited)], "Edit the notes by hand. (#10)");
@@ -529,14 +529,14 @@ fn checks_that_only_release_commits_edit_the_document() {
         fixture
             .call("releases:check", &[&base, "--head", &release])
             .unwrap(),
-        serde_json::json!({"changed": true, "release": true})
+        serde_json::json!({"changed": true, "curated": false, "release": true})
     );
     fixture.git(&["switch", "--quiet", "--create", "moved", &base]);
     fixture.commit(&[("src/moved.rs", "// Moved.\n")], "Move on. (#11)");
     fixture.git(&["merge", "--quiet", "--no-ff", "--no-edit", "release-v0.2.0"]);
     assert_eq!(
         fixture.call("releases:check", &[&base]).unwrap(),
-        serde_json::json!({"changed": true, "release": true})
+        serde_json::json!({"changed": true, "curated": false, "release": true})
     );
 
     // A hand edit brought in by a merge fails, naming the commit.
@@ -550,7 +550,10 @@ fn checks_that_only_release_commits_edit_the_document() {
     fixture.write("releases.md", &edited);
     fixture.git(&["commit", "--quiet", "--all", "--no-edit"]);
     let error = fixture.call("releases:check", &[&base]).unwrap_err();
-    assert!(error.to_string().contains("but a merge does"), "{error}");
+    assert!(
+        error.to_string().contains("but a merge changes more"),
+        "{error}"
+    );
     fixture.git(&["switch", "--quiet", "main"]);
     assert!(
         fixture
@@ -568,7 +571,7 @@ fn checks_that_only_release_commits_edit_the_document() {
     let unrelated = fixture.commit(&[("other.md", "Other.\n")], "Unrelated.");
     fixture.git(&["switch", "--quiet", "main"]);
     let error = fixture.call("releases:check", &[&unrelated]).unwrap_err();
-    assert!(error.to_string().contains(": git diff"), "{error}");
+    assert!(error.to_string().contains(": git merge-base"), "{error}");
 }
 
 #[test]
@@ -659,7 +662,7 @@ fn a_release_trailer_counts_only_on_generated_notes() {
     let release = fixture.release("v0.2.0");
     assert_eq!(
         fixture.call("releases:check", &[&base]).unwrap(),
-        serde_json::json!({"changed": true, "release": true})
+        serde_json::json!({"changed": true, "curated": false, "release": true})
     );
     fixture.write("Cargo.toml", "[package\n");
     forged_error(&fixture, &base, &release);
@@ -693,4 +696,374 @@ fn generation_reports_git_and_manifest_errors() {
 
     fixture.write("Cargo.toml", "[package\n");
     assert!(fixture.call("releases:pending", &[]).is_err());
+}
+
+const UNRELEASED: &str =
+    "# Releases\n\n## Unreleased\n\n- Hand-written.\n\n## v0.1.0\n\n- First.\n";
+
+/// The document with the body of its `## Unreleased` section replaced.
+fn curated(document: &str, body: &str) -> String {
+    document.replace("- Hand-written.\n", body)
+}
+
+const CURATED: &str = "**Breaking changes**\n\n- Curated: `parse` returns a `Result`.\n\n**Changes**\n\n- Hand-written.\n";
+
+fn breaking_subjects(pending: &Value) -> Vec<(String, bool)> {
+    pending
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|commit| {
+            let superseded = &commit["breaking_superseded"];
+            assert!(superseded.is_null() || superseded == true, "{commit}");
+            (
+                commit["subject"].as_str().unwrap().to_owned(),
+                superseded == true,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_curated_breaking_list_replaces_the_paragraphs_of_commits_up_to_its_curation() {
+    let fixture = Fixture::new(UNRELEASED);
+    let link = |number: u32| format!("([#{number}]({REPOSITORY}/pull/{number}))");
+    let typo = fixture.sha("Fix a typo.");
+    let typo = format!(
+        "- Fix a typo. ([{}]({REPOSITORY}/commit/{typo}))\n",
+        &typo[..7]
+    );
+    let older = format!(
+        "- Share the task package. {}\n{typo}- Change the parser's result. {}\n- Add the parser. {}\n",
+        link(6),
+        link(4),
+        link(2)
+    );
+
+    // Without a curated list, editing the body supersedes nothing.
+    fixture.commit(
+        &[("releases.md", &curated(UNRELEASED, "- Rewritten.\n"))],
+        "Rewrite the unreleased notes. (#7)",
+    );
+    assert_eq!(
+        fixture.call("releases:notes", &["Unreleased"]).unwrap(),
+        format!(
+            "**Breaking changes**\n\n- `parse` returns a `Result`. {}\n\n**Changes**\n\n- Rewritten.\n- Rewrite the unreleased notes. {}\n{older}",
+            link(4),
+            link(7)
+        )
+    );
+    let pending = fixture.call("releases:pending", &[]).unwrap();
+    assert!(
+        breaking_subjects(&pending)
+            .iter()
+            .all(|(_, superseded)| !superseded)
+    );
+
+    // The curation's own paragraphs and those before it give way to its list,
+    // but a later pull request's still follow it.
+    fixture.commit(
+        &[("releases.md", &curated(UNRELEASED, CURATED))],
+        "Curate the breaking changes. (#8)\n\nBreaking: Superseded by the list itself.",
+    );
+    fixture.commit(
+        &[("src/parser.rs", "// Parser of strings.\n")],
+        "Parse strings. (#9)\n\nBreaking: `parse` takes a `&str`.",
+    );
+    let expected = format!(
+        "**Breaking changes**\n\n- Curated: `parse` returns a `Result`.\n- `parse` takes a `&str`. {}\n\n**Changes**\n\n- Hand-written.\n- Parse strings. {}\n- Curate the breaking changes. {}\n- Rewrite the unreleased notes. {}\n{older}",
+        link(9),
+        link(9),
+        link(8),
+        link(7)
+    );
+    assert_eq!(
+        fixture.call("releases:notes", &["Unreleased"]).unwrap(),
+        expected
+    );
+    let pending = fixture.call("releases:pending", &[]).unwrap();
+    assert_eq!(
+        breaking_subjects(&pending),
+        [
+            ("Parse strings. (#9)".to_owned(), false),
+            ("Curate the breaking changes. (#8)".to_owned(), true),
+            ("Rewrite the unreleased notes. (#7)".to_owned(), true),
+            ("Share the task package. (#6)".to_owned(), true),
+            ("Fix a typo.".to_owned(), true),
+            ("Change the parser's result. (#4)".to_owned(), true),
+            ("Add the parser. (#2)".to_owned(), true),
+        ]
+    );
+
+    // A scope that leaves out the document still supersedes by position.
+    let scoped = fixture.call(
+        "releases:notes",
+        &["Unreleased", "--scope", "src/parser.rs", "--repository", ""],
+    );
+    assert_eq!(
+        scoped.unwrap(),
+        "**Breaking changes**\n\n- Curated: `parse` returns a `Result`.\n- `parse` takes a `&str`. (#9)\n\n**Changes**\n\n- Hand-written.\n- Parse strings. (#9)\n- Change the parser's result. (#4)\n- Add the parser. (#2)\n"
+    );
+
+    // Changing only the line endings of the document is no curation.
+    fixture.commit(
+        &[(
+            "releases.md",
+            &curated(UNRELEASED, CURATED).replace('\n', "\r\n"),
+        )],
+        "Use CRLF. (#10)\n\nBreaking: Line endings.",
+    );
+    let expected = expected
+        .replace(
+            "- `parse` takes",
+            &format!("- Line endings. {}\n- `parse` takes", link(10)),
+        )
+        .replace(
+            "- Hand-written.\n",
+            &format!("- Hand-written.\n- Use CRLF. {}\n", link(10)),
+        );
+    assert_eq!(
+        fixture.call("releases:notes", &["Unreleased"]).unwrap(),
+        expected
+    );
+
+    // The release writes, verifies and passes the check with the same notes.
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&["switch", "--quiet", "--create", "release-v0.2.0"]);
+    fixture.release("v0.2.0");
+    assert_eq!(
+        fixture.call("releases:notes", &["v0.2.0"]).unwrap(),
+        format!("\r\n{}\r\n", expected.replace('\n', "\r\n"))
+    );
+    assert!(fixture.call("releases:verify", &["v0.2.0"]).is_ok());
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        serde_json::json!({"changed": true, "curated": false, "release": true})
+    );
+}
+
+#[test]
+fn a_merge_on_the_first_parent_history_can_curate_the_list() {
+    let fixture = Fixture::new(UNRELEASED);
+    fixture.git(&["switch", "--quiet", "--create", "curation"]);
+    fixture.commit(
+        &[("releases.md", &curated(UNRELEASED, CURATED))],
+        "Curate the breaking changes.\n\nBreaking: On the side branch.",
+    );
+    fixture.git(&["switch", "--quiet", "main"]);
+    fixture.commit(
+        &[("src/early.rs", "// Early.\n")],
+        "Break early. (#7)\n\nBreaking: Early.",
+    );
+    fixture.git(&[
+        "merge",
+        "--quiet",
+        "--no-ff",
+        "--message",
+        "Merge the curation. (#8)\n\nBreaking: In the merge.",
+        "curation",
+    ]);
+    fixture.commit(
+        &[("src/late.rs", "// Late.\n")],
+        "Break late. (#9)\n\nBreaking: Late.",
+    );
+    let notes = fixture
+        .call("releases:notes", &["Unreleased", "--repository", ""])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        notes.starts_with(
+            "**Breaking changes**\n\n- Curated: `parse` returns a `Result`.\n- Late. (#9)\n\n**Changes**\n\n- Hand-written.\n- Break late. (#9)\n- Merge the curation. (#8)\n- Break early. (#7)\n"
+        ),
+        "{notes}"
+    );
+
+    // A merge that leaves the section as its first parent had it is no curation.
+    fixture.git(&["switch", "--quiet", "--create", "stale", "curation~1"]);
+    fixture.commit(&[("src/stale.rs", "// Stale.\n")], "Stale.");
+    fixture.git(&["switch", "--quiet", "main"]);
+    fixture.git(&[
+        "merge",
+        "--quiet",
+        "--no-ff",
+        "--message",
+        "Merge a stale branch. (#10)",
+        "stale",
+    ]);
+    fixture.commit(
+        &[("src/later.rs", "// Later.\n")],
+        "Break later. (#11)\n\nBreaking: Later.",
+    );
+    let notes = fixture
+        .call("releases:notes", &["Unreleased", "--repository", ""])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        notes.starts_with(
+            "**Breaking changes**\n\n- Curated: `parse` returns a `Result`.\n- Later. (#11)\n- Late. (#9)\n\n"
+        ),
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_curated_list_from_before_the_release_range_supersedes_nothing() {
+    let fixture = Fixture::new(&curated(UNRELEASED, CURATED));
+    let notes = fixture
+        .call("releases:notes", &["Unreleased", "--repository", ""])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        notes.starts_with(
+            "**Breaking changes**\n\n- Curated: `parse` returns a `Result`.\n- `parse` returns a `Result`. (#4)\n\n"
+        ),
+        "{notes}"
+    );
+    let pending = fixture.call("releases:pending", &[]).unwrap();
+    assert!(
+        breaking_subjects(&pending)
+            .iter()
+            .all(|(_, superseded)| !superseded)
+    );
+
+    // Without history before it, the first commit is the curation.
+    let bare = Fixture::empty();
+    bare.commit(
+        &[("releases.md", &curated(UNRELEASED, CURATED))],
+        "Start.\n\nBreaking: Superseded.",
+    );
+    assert_eq!(
+        bare.call("releases:notes", &["Unreleased"]).unwrap(),
+        "**Breaking changes**\n\n- Curated: `parse` returns a `Result`.\n\n**Changes**\n\n- Hand-written.\n- Start.\n"
+    );
+    // The history of a document outside the repository cannot be searched.
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(
+        outside.path().join("releases.md"),
+        curated(UNRELEASED, CURATED),
+    )
+    .unwrap();
+    let name = outside.path().file_name().unwrap().to_str().unwrap();
+    let path = format!("../{name}/releases.md");
+    let error = bare
+        .call("releases:notes", &["Unreleased", "--path", &path])
+        .unwrap_err();
+    assert!(error.to_string().contains(": git log"), "{error}");
+}
+
+#[test]
+fn checks_allow_pull_requests_to_change_only_the_unreleased_body() {
+    for ending in ["\n", "\r\n"] {
+        let document = UNRELEASED.replace('\n', ending);
+        let fixture = Fixture::new(&document);
+        let base = fixture.git(&["rev-parse", "HEAD"]);
+        let curation = curated(UNRELEASED, CURATED).replace('\n', ending);
+        let passes = |fixture: &Fixture| {
+            assert_eq!(
+                fixture.call("releases:check", &[&base]).unwrap(),
+                serde_json::json!({"changed": true, "curated": true, "release": false}),
+                "{ending:?}"
+            );
+        };
+        let fails = |fixture: &Fixture, culprit: &str| {
+            let error = fixture.call("releases:check", &[&base]).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("but {culprit} changes more")),
+                "{ending:?}: {message}"
+            );
+        };
+
+        // A curation, and a later one on top of it.
+        fixture.commit(&[("releases.md", &curation)], "Curate. (#20)");
+        passes(&fixture);
+        let again = curation.replace("Curated:", "Curated again:");
+        fixture.commit(&[("releases.md", &again)], "Curate again. (#21)");
+        passes(&fixture);
+
+        // A commit that also edits a released section, or only the heading.
+        for edit in [
+            curation.replace("- First.", "- First, edited."),
+            curation.replace("## Unreleased", "## Unreleased notes"),
+            curation.replace("## Unreleased", "### Unreleased"),
+            curation.replace(&format!("## Unreleased{ending}{ending}"), ""),
+            curation.replace("# Releases", "# Release notes"),
+            curation.replace(
+                "- Hand-written.",
+                "- Hand-written.\n\n## v0.0.9\n\n- Sneaked.",
+            ),
+            UNRELEASED
+                .replace("- Hand-written.\n", CURATED)
+                .replace('\n', if ending == "\n" { "\r\n" } else { "\n" }),
+        ] {
+            fixture.git(&["reset", "--quiet", "--hard", &base]);
+            fixture.commit(&[("releases.md", &curation)], "Curate. (#20)");
+            let sha = fixture.commit(&[("releases.md", &edit)], "Edit. (#22)");
+            fails(&fixture, &sha[..12]);
+        }
+
+        // Adding the section to a document without one.
+        fixture.git(&["reset", "--quiet", "--hard", &base]);
+        let released = fixture.commit(
+            &[("releases.md", &RELEASES.replace('\n', ending))],
+            "Remove the section. (#23)",
+        );
+        let restored = fixture.commit(&[("releases.md", &curation)], "Add it back. (#24)");
+        let error = fixture.call("releases:check", &[&base]).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("but {}, {}", &restored[..12], &released[..12])),
+            "{message}"
+        );
+
+        // An edit to a released section made only in a merge of a curation.
+        fixture.git(&["reset", "--quiet", "--hard", &base]);
+        fixture.git(&[
+            "switch",
+            "--quiet",
+            "--create",
+            format!("side{}", ending.len()).as_str(),
+        ]);
+        fixture.commit(&[("releases.md", &curation)], "Curate. (#20)");
+        let side = fixture.git(&["rev-parse", "HEAD"]);
+        fixture.git(&["switch", "--quiet", "main"]);
+        fixture.commit(&[("src/other.rs", "// Other.\n")], "Other. (#25)");
+        let other = fixture.git(&["rev-parse", "HEAD"]);
+        fixture.git(&["merge", "--quiet", "--no-ff", "--no-commit", &side]);
+        fixture.write(
+            "releases.md",
+            &curation.replace("- First.", "- First, edited."),
+        );
+        fixture.git(&["commit", "--quiet", "--all", "--no-edit"]);
+        fails(&fixture, "a merge");
+
+        // A merge whose resolution changes only the body passes.
+        fixture.git(&["reset", "--quiet", "--hard", &other]);
+        fixture.git(&["merge", "--quiet", "--no-ff", "--no-commit", &side]);
+        fixture.write("releases.md", &again);
+        fixture.git(&["commit", "--quiet", "--all", "--no-edit"]);
+        passes(&fixture);
+        // So does one whose branch never touched the document.
+        fixture.git(&[
+            "switch",
+            "--quiet",
+            "--create",
+            format!("plain{}", ending.len()).as_str(),
+            &base,
+        ]);
+        fixture.commit(&[("src/plain.rs", "// Plain.\n")], "Plain. (#26)");
+        let plain = fixture.git(&["rev-parse", "HEAD"]);
+        fixture.git(&["switch", "--quiet", "main"]);
+        fixture.git(&["reset", "--quiet", "--hard", &other]);
+        fixture.git(&["merge", "--quiet", "--no-ff", "--no-commit", &plain]);
+        fixture.write("releases.md", &again);
+        fixture.git(&["commit", "--quiet", "--all", "--no-edit"]);
+        passes(&fixture);
+    }
 }

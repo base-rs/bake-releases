@@ -24,7 +24,7 @@ This crate only manages the Markdown release document. Cargo publication and Git
 
 ## Generated release notes
 
-Nobody edits `releases.md` by hand. When a release is prepared, `releases:update vX.Y.Z` writes the version's section from Git history, so pull requests never conflict on the file:
+Nobody edits the released sections of `releases.md` by hand. When a release is prepared, `releases:update vX.Y.Z` writes the version's section from Git history, so pull requests never conflict on the file:
 
 - One line for each commit on the first-parent history since the previous release tag, newest first, holding its subject verbatim. With squash merges the subject is the pull request title, so write titles for users. A trailing `(#N)` becomes a link to the pull request, and a commit without one links to itself. Links are built from `--repository URL`, or else the manifest's `repository`; without either, subjects are kept as they are.
 - A **Breaking changes** list at the top, from every paragraph of a commit body (the pull request description) that begins `Breaking:`, in any case, followed by a **Changes** lead-in. Say what breaks and how to migrate.
@@ -33,6 +33,8 @@ Nobody edits `releases.md` by hand. When a release is prepared, `releases:update
 
 The same history always gives byte-identical notes, already in the form `markdown:normalize` writes. An existing `## Unreleased` section is replaced, and its body is kept so notes written before the switch are not lost: whatever follows a **Breaking changes** lead-in there, up to a **Changes** one, comes first in the one **Breaking changes** list, before the generated breaking changes, and the rest of it comes first in the changes, before the generated lines. A kept entry and a generated one that describe the same change both appear. `update` fails when there are no commits to describe.
 
+A pull request may change the body of `## Unreleased`, and nothing else, to curate the next version's breaking changes, for example when several unreleased pull requests changed the same interface, or when a squash merge lost a description's `Breaking:` paragraphs. When the kept body has a **Breaking changes** list, it replaces the `Breaking:` paragraphs of every commit in the release up to and including the curation: the newest commit on the first-parent history since the previous release tag whose `## Unreleased` body, line endings aside, differs from its first parent's. Paragraphs of later commits still follow the curated items, so a breaking change merged after the curation is not lost. Without a curated list, or when no commit in the release changed the section, nothing is replaced. The **Changes** list is always generated from the subjects. `releases:pending` marks the commits whose paragraphs the list replaces with `"breaking_superseded": true`.
+
 ```sh
 cargo bake releases:notes Unreleased     # Preview the next section without writing it.
 cargo bake releases:pending              # List the commits it describes; empty means nothing to release.
@@ -40,7 +42,7 @@ cargo bake releases:verify v0.2.0 --sha "$CANDIDATE"
 cargo bake releases:check "$BASE"
 ```
 
-`releases:verify` regenerates the section from the history of the candidate's first parent, which for a squash or merge candidate is the target branch, and fails unless it matches the committed `## vX.Y.Z` section. This catches hand edits and features merged after the release was prepared. `releases:check BASE` fails when `HEAD` (or `--head REV`) changes `releases.md` since its merge base with `BASE` and a commit making the change, merges aside, is not a release commit. A release commit has a `Release: vX.Y.Z` trailer and leaves `releases.md` exactly as `releases:update vX.Y.Z` writes it from the history of the commit's first parent, with the manifest's options, so a trailer copied into a hand edit's message or a pull request description does not count. Run it in pull request and merge queue CI, where `HEAD` may be GitHub's merge commit, and on pushes with the branch's tip before the push as `BASE`, which checks what the squash merge landed.
+`releases:verify` regenerates the section from the history of the candidate's first parent, which for a squash or merge candidate is the target branch, and fails unless it matches the committed `## vX.Y.Z` section. This catches hand edits and features merged after the release was prepared. `releases:check BASE` fails when `HEAD` (or `--head REV`) changes `releases.md` since its merge base with `BASE` other than by release commits or by changes to the body of `## Unreleased`: each commit making the change, merges aside, must be a release commit or leave everything but that body, the heading line included, byte for byte as its first parent has it, and, unless a release commit is among them, so must the change as a whole, which catches an edit made in a merge. A release commit has a `Release: vX.Y.Z` trailer and leaves `releases.md` exactly as `releases:update vX.Y.Z` writes it from the history of the commit's first parent, with the manifest's options, so a trailer copied into a hand edit's message or a pull request description does not count. Run it in pull request and merge queue CI, where `HEAD` may be GitHub's merge commit, and on pushes with the branch's tip before the push as `BASE`, which checks what the squash merge landed.
 
 ## Document format
 
