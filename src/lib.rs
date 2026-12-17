@@ -388,7 +388,7 @@ fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
 /// add the section where a release would go, keeping the document's other
 /// bytes, line endings and mode, with a body of the curated shape: optional
 /// `**Breaking changes**` and `**Changes**` lead-ins, each followed by one
-/// bullet list of single-paragraph items without raw HTML. Unless a release
+/// `-` bullet list of single-paragraph items without raw HTML. Unless a release
 /// commit is among them, the change as a whole must be such a curation too,
 /// which catches an edit made in a merge. A release commit carries a
 /// `Release: VERSION` trailer and writes exactly the notes generated for
@@ -451,7 +451,7 @@ pub fn check(
             ""
         };
         return Err(Error::new(format!(
-            "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section before the newest release's or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one bullet list, then an optional `**Changes**` lead-in and one bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
+            "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section just before the first `##` heading or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one `-` bullet list, then an optional `**Changes**` lead-in and one `-` bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
         )));
     }
     bake::value(BTreeMap::from([

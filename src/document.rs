@@ -254,8 +254,11 @@ fn is_curated_shape(body: &str) -> bool {
         }
         false
     };
+    let source = |id: NodeId| &body[document.node(id).unwrap().span.clone()];
+    // `-` bullets, as the generated items use, so that they continue the list.
     let is_list = |id: NodeId| {
         matches!(kind(id), EventKind::Start(Tag::List { start: None, .. }))
+            && source(id).starts_with('-')
             && blocks(id).into_iter().all(|item| {
                 let content = blocks(item);
                 content.len() == 1
@@ -264,10 +267,10 @@ fn is_curated_shape(body: &str) -> bool {
             })
     };
     let lead_in = |id: NodeId| {
-        let source = &body[document.node(id).unwrap().span.clone()];
+        let paragraph = matches!(kind(id), EventKind::Start(Tag::Paragraph { .. }));
         [BREAKING_LEAD_IN, CHANGES_LEAD_IN]
             .iter()
-            .position(|lead_in| source.trim() == *lead_in)
+            .position(|lead_in| paragraph && source(id).trim() == *lead_in)
     };
     let shape: Option<String> = blocks(document.root())
         .into_iter()
@@ -779,7 +782,6 @@ mod tests {
                 "**Breaking changes**\n\n- Curated.\n\n**Changes**\n\n- Kept.\n",
                 "**Breaking changes**\n\n- Curated.\n",
                 "**Changes**\n\n- Kept.\n",
-                "* Starred.\n* Again.\n",
                 "- Loose.\n\n- List.\n",
                 "- Lazy\ncontinuation.\n",
                 "",
@@ -812,6 +814,10 @@ mod tests {
                 with("**Breaking changes:**\n\n- Curated.\n"),
                 with("### Breaking changes\n\n- Curated.\n"),
                 with("1. Ordered.\n"),
+                with("* Starred.\n* Again.\n"),
+                with("+ Plussed.\n"),
+                with("    **Breaking changes**\n\n- Curated.\n"),
+                with("\t**Changes**\n\n- Kept.\n"),
                 with("- Kept.\n  - Nested.\n"),
                 with("- Kept.\n\n  More.\n"),
                 with("- Kept.\n\n## Unreleased\n\n- Again.\n"),
