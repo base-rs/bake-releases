@@ -1,5 +1,14 @@
 # Releases
 
+## v0.3.13
+
+- Let a pull request curate the next release's breaking changes in `## Unreleased`, whose list replaces the `Breaking:` paragraphs of the commits up to the curation. ([#47](https://github.com/base-rs/bake-releases/pull/47))
+- Update bake to 0.30 and bake-cargo to 0.14. ([#46](https://github.com/base-rs/bake-releases/pull/46))
+- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#45](https://github.com/base-rs/bake-releases/pull/45))
+- Run tasks with bake::main(), which reports errors through base-console. ([#44](https://github.com/base-rs/bake-releases/pull/44))
+- Let the private task package accept newer Bake tooling. ([#43](https://github.com/base-rs/bake-releases/pull/43))
+- Say what counts as a breaking change in the release notes guide, with an example. ([#41](https://github.com/base-rs/bake-releases/pull/41))
+
 ## v0.3.12
 
 - Count a `Release:` trailer in `releases:check` only on a commit that writes exactly the generated release notes, so a hand edit cannot pass by copying it. ([#39](https://github.com/base-rs/bake-releases/pull/39))

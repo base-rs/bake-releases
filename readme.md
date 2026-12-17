@@ -64,6 +64,15 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.3.13
+
+- Let a pull request curate the next release's breaking changes in `## Unreleased`, whose list replaces the `Breaking:` paragraphs of the commits up to the curation. ([#47](https://github.com/base-rs/bake-releases/pull/47))
+- Update bake to 0.30 and bake-cargo to 0.14. ([#46](https://github.com/base-rs/bake-releases/pull/46))
+- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#45](https://github.com/base-rs/bake-releases/pull/45))
+- Run tasks with bake::main(), which reports errors through base-console. ([#44](https://github.com/base-rs/bake-releases/pull/44))
+- Let the private task package accept newer Bake tooling. ([#43](https://github.com/base-rs/bake-releases/pull/43))
+- Say what counts as a breaking change in the release notes guide, with an example. ([#41](https://github.com/base-rs/bake-releases/pull/41))
+
 ### v0.3.12
 
 - Count a `Release:` trailer in `releases:check` only on a commit that writes exactly the generated release notes, so a hand edit cannot pass by copying it. ([#39](https://github.com/base-rs/bake-releases/pull/39))
@@ -71,11 +80,6 @@ See [releases.md](releases.md) for the full release history.
 ### v0.3.11
 
 - Write one Breaking changes list when the kept `## Unreleased` body has its own, kept entries first, then the generated ones. ([#37](https://github.com/base-rs/bake-releases/pull/37))
-
-### v0.3.10
-
-- Generate each version's section of `releases.md` from Git history, so pull requests no longer edit it. `releases:update` lists the subject of each commit since the previous release tag, newest first and linked to its pull request, under any **Breaking changes** taken from `Breaking:` paragraphs in commit bodies, and keeps the body of an existing `## Unreleased` section. `releases:notes Unreleased` previews the section, `releases:pending` lists its commits, `releases:verify` checks a release candidate's section against its history, and `releases:check` rejects hand edits in pull requests. `insert_notes` writes generated `Notes` into a document, and `update_document` is deprecated.
-- Generate each version's release notes from Git history, so pull requests never edit `releases.md`. ([#35](https://github.com/base-rs/bake-releases/pull/35))
 
 <!-- bake-readme:releases:end -->
 
