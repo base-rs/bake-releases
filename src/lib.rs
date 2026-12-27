@@ -404,33 +404,140 @@ pub fn verify(
     ]))
 }
 
-/// Whether `sha`, whose `Release:` trailer names `version`, leaves `path` exactly
-/// as `releases:update VERSION`, with the options the release hook uses, writes
-/// it from the history of the commit's first parent, keeping its mode, or
-/// creating it as a regular file when the parent has none. A hand edit whose
-/// message carries a copied or forged trailer does not.
-fn writes_generated_notes(
+/// Why the release document `path` in `after`, which adds the `## VERSION` heading for `version`, is not exactly what `releases:update VERSION`, with the options the release hook uses, writes from the history of `before`, the commit's first parent, byte for byte, keeping the document's mode or creating it as a regular file when the parent has none, or `None` when it is. A hand edit that adds the heading, or copies a trailer, is not.
+fn generation_mismatch(
     context: &Context,
     version: &str,
     path: &str,
     before: &Entry,
     after: &Entry,
-) -> bool {
-    let (parent, sha) = (&before.revision, &after.revision);
-    if !keeps_mode(before.mode(), after.mode()) {
-        return false;
-    }
-    let document = match before.entry.as_str() {
-        "" => Ok(String::new()),
-        _ => history::file_at(context, parent, path),
+) -> Option<String> {
+    let parent = &before.revision;
+    let Some(committed) = after.text(context, path) else {
+        return Some(format!("{path} is not valid UTF-8"));
     };
-    let expected = document.and_then(|document| {
+    let expected = history::file_or_empty_at(context, parent, path).and_then(|document| {
         let options = Options::default();
         let generated = generate(context, Some(version), parent, options, &document, path)?;
         insert_notes(&document, version, &generated.require_commits()?.notes)
     });
-    let committed = history::file_at(context, sha, path);
-    matches!((expected, committed), (Ok(expected), Ok(committed)) if expected.lines().eq(committed.lines()))
+    match expected {
+        Err(error) => Some(format!(
+            "the notes for {version} cannot be generated from the history of its first parent: {error}"
+        )),
+        Ok(expected) if expected != committed => {
+            let difference = if expected.lines().eq(committed.lines()) {
+                "its line endings or final newline differ".to_owned()
+            } else {
+                first_difference(&expected, &committed)
+            };
+            Some(format!(
+                "{path} differs from what `releases:update {version}` writes from the history of its first parent: {difference}"
+            ))
+        }
+        Ok(_) if !keeps_mode(before.mode(), after.mode()) => Some(format!(
+            "it gives {path} the mode {}, where a release keeps the document's mode, or creates it as a regular file",
+            after.mode()
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// How `releases:check` judges a commit that changes the release document by more than a curation.
+enum Judgement {
+    /// A release commit.
+    Release,
+    /// A hand edit that does not look like a release: it adds no `##` version heading and has no `Release:` trailer.
+    Edit,
+    /// A commit that looks like a release, by a version heading it adds or its trailer, but is not one, for the reason given.
+    Refused(String),
+}
+
+/// Judge the commit `after`, abbreviated `short`, whose first parent is `before` and whose `Release:` trailers are `trailer`, one a line, empty when it has none.
+///
+/// It is a release commit when it adds exactly one `##` version heading, the checked-out manifest's tag prefix followed by a semantic version above every such tag reachable from its first parent, any trailer names the same version, and it writes exactly the notes `releases:update` generates for that version from its first parent's history, keeping the document's mode or creating it as a regular file. Other headings it adds are judged by that comparison. A commit that adds no version heading is a hand edit, and is refused as a release when it has a trailer. Package versions are not read here, so a commit that adds the generated section for a version its manifests do not raise is a release commit to this check; `bake-cargo` publishes only a version the manifests raise, and requires its heading.
+fn judge(
+    context: &Context,
+    short: &str,
+    trailer: &str,
+    path: &str,
+    before: &Entry,
+    after: &Entry,
+) -> Result<Judgement> {
+    let parent = &before.revision;
+    let text = |entry: &Entry| history::file_at(context, &entry.revision, path).unwrap_or_default();
+    let added = document::added_headings(&text(before), &text(after));
+    let trailers: Vec<&str> = trailer.lines().map(str::trim).collect();
+    if added.is_empty() && trailers.is_empty() {
+        return Ok(Judgement::Edit);
+    }
+    let prefix = Project::read(context.root())
+        .map_err(|error| {
+            Error::new(format!(
+                "releases:check reads the tag prefix from the checked-out manifest to judge {short}, which adds a `##` heading or has a `Release:` trailer: {error}"
+            ))
+        })?
+        .tag_prefix;
+    let form = if prefix.is_empty() {
+        "a semantic version".to_owned()
+    } else {
+        format!("`{prefix}` followed by a semantic version")
+    };
+    let parse = |title: &str| title.strip_prefix(&prefix).and_then(Version::parse);
+    let versions: Vec<(&str, Version)> = added
+        .iter()
+        .filter_map(|title| Some((title.as_str(), parse(title)?)))
+        .collect();
+    let refuse = |reason: String| Ok(Judgement::Refused(reason));
+    let (heading, version) = match versions.as_slice() {
+        [] if trailers.is_empty() => return Ok(Judgement::Edit),
+        [] => {
+            return refuse(format!(
+                "{short} has a `Release:` trailer naming {}, but adds no release heading, {form}",
+                trailers.join(", ")
+            ));
+        }
+        [(heading, version)] => (*heading, version),
+        several => {
+            let headings: Vec<String> = several
+                .iter()
+                .map(|(heading, _)| format!("`## {heading}`"))
+                .collect();
+            return refuse(format!(
+                "{short} adds {} release headings, {}, where a release adds one",
+                several.len(),
+                headings.join(", ")
+            ));
+        }
+    };
+    let wrong: Vec<&str> = trailers
+        .iter()
+        .copied()
+        .filter(|trailer| *trailer != heading)
+        .collect();
+    if !wrong.is_empty() {
+        return refuse(format!(
+            "{short} has a `Release:` trailer naming {}, but adds the `## {heading}` heading",
+            wrong.join(", ")
+        ));
+    }
+    let tag = history::previous_tag(context, &prefix, parent, None)
+        .ok()
+        .flatten()
+        .filter(|tag| parse(tag).is_some_and(|tagged| tagged >= *version));
+    if let Some(tag) = tag {
+        return refuse(format!(
+            "{short} adds `## {heading}`, which is not above the {tag} tag"
+        ));
+    }
+    Ok(
+        match generation_mismatch(context, heading, path, before, after) {
+            None => Judgement::Release,
+            Some(reason) => {
+                Judgement::Refused(format!("{short} adds `## {heading}`, but {reason}"))
+            }
+        },
+    )
 }
 
 /// The release document's tree entry in a revision, read once for each
@@ -505,12 +612,7 @@ fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
 /// curation, as a regular file holding only the `## Unreleased` section,
 /// beginning with its heading, with `\n` line endings. Unless a release
 /// commit is among them, the change as a whole must be such a curation too,
-/// which catches an edit made in a merge. A release commit carries a
-/// `Release: VERSION` trailer and writes exactly the notes generated for
-/// `VERSION` from its first parent's history, so a trailer alone, which any
-/// commit message or pull request description can carry, is not enough. `head`
-/// may be GitHub's pull request or merge queue merge commit, or the new tip of
-/// a branch after a push, with `base` the tip before it.
+/// which catches an edit made in a merge. A release commit adds exactly one version heading, above the reachable release tags, and leaves the document exactly as the notes generated for that version from its first parent's history write it. A `Release:` trailer is optional, but one that names another version is refused, as is a commit that adds several version headings, and a trailer on a commit that adds none does not make it a release. `head` may be GitHub's pull request or merge queue merge commit, or the new tip of a branch after a push, with `base` the tip before it.
 #[bake::task]
 pub fn check(
     context: &mut Context,
@@ -536,40 +638,46 @@ pub fn check(
     let entry = |revision: &str| Entry::read(context, revision.to_owned(), &path);
     let (start, end) = (entry(&merge_base), entry(&head));
     let changed = start.as_ref().map(|start| &start.entry) != end.as_ref().map(|end| &end.entry);
-    let (mut releases, mut edits) = (0, Vec::new());
-    for (sha, release) in &editors {
+    let (mut releases, mut edits, mut refusals) = (0, Vec::new(), Vec::new());
+    for (sha, trailer) in &editors {
         let (before, after) = (entry(&format!("{sha}^1")), entry(sha));
         if curates(context, &path, &before, &after) {
             continue;
         }
-        let released = match (&before, &after) {
-            (Some(before), Some(after)) if !release.is_empty() => {
-                writes_generated_notes(context, release, &path, before, after)
-            }
-            _ => false,
-        };
-        if released {
-            releases += 1;
-        } else {
-            edits.push((sha.get(..12).unwrap_or(sha), !release.is_empty()));
+        let short = sha.get(..12).unwrap_or(sha);
+        // A revision that cannot be read is judged a hand edit.
+        let judgement = before
+            .as_ref()
+            .zip(after.as_ref())
+            .map(|(before, after)| judge(context, short, trailer, &path, before, after))
+            .transpose()?
+            .unwrap_or(Judgement::Edit);
+        match judgement {
+            Judgement::Release => releases += 1,
+            Judgement::Edit => edits.push(short),
+            Judgement::Refused(reason) => refusals.push(reason),
         }
     }
     let confined = || releases > 0 || curates(context, &path, &start, &end);
-    if changed && (!edits.is_empty() || !confined()) {
-        let commits = if edits.is_empty() {
-            "a merge".to_owned()
-        } else {
-            let shas: Vec<&str> = edits.iter().map(|(sha, _)| *sha).collect();
-            shas.join(", ")
-        };
-        let trailer = if edits.iter().any(|(_, trailer)| *trailer) {
-            "; a `Release:` trailer counts only on a commit whose notes are the ones `releases:update` generates"
-        } else {
-            ""
-        };
-        return Err(Error::new(format!(
-            "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section just before the first `##` heading, or creating the file holding only that section, as a regular file with `\\n` line endings that begins with its heading, or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one `-` bullet list, then an optional `**Changes**` lead-in and one `-` bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
-        )));
+    if changed && (!edits.is_empty() || !refusals.is_empty() || !confined()) {
+        let mut problems = Vec::new();
+        if !refusals.is_empty() {
+            problems.push(format!(
+                "{path} is generated from Git history, and beyond its `## Unreleased` section only a release commit may change it: one that adds a single version heading, the manifest's tag prefix followed by a semantic version above every such tag reachable from its first parent, leaves the document byte for byte as `releases:update VERSION` writes it from the history of that parent, keeping its mode or creating it as a regular file, and has no `Release:` trailer naming another version; {}. Prepare the release with the release task from the current branch rather than writing or editing its notes",
+                refusals.join("; ")
+            ));
+        }
+        if !edits.is_empty() || refusals.is_empty() {
+            let commits = if edits.is_empty() {
+                "a merge".to_owned()
+            } else {
+                edits.join(", ")
+            };
+            problems.push(format!(
+                "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section just before the first `##` heading, or creating the file holding only that section, as a regular file with `\\n` line endings that begins with its heading, or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one `-` bullet list, then an optional `**Changes**` lead-in and one `-` bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description"
+            ));
+        }
+        return Err(Error::new(problems.join(". ")));
     }
     bake::value(BTreeMap::from([
         ("changed", changed),

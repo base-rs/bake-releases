@@ -323,6 +323,30 @@ pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
     unchanged && ending == line_ending(after) && is_curated_shape(&after[new_body])
 }
 
+/// Return the titles of the `##` headings other than `Unreleased` that `after` has more of than `before`, in `after`'s order. These are the release sections a commit adds, and `releases:update` adds exactly one. A heading that appears once more than before counts as added, so a second copy of an existing heading does too.
+pub(crate) fn added_headings(before: &str, after: &str) -> Vec<String> {
+    let titles = |source: &str| -> Vec<String> {
+        headings(source)
+            .into_iter()
+            .filter(|heading| heading.level == 2 && heading.title != "Unreleased")
+            .map(|heading| heading.title)
+            .collect()
+    };
+    let mut remaining = titles(before);
+    titles(after)
+        .into_iter()
+        .filter(
+            |title| match remaining.iter().position(|old| old == title) {
+                Some(position) => {
+                    remaining.swap_remove(position);
+                    false
+                }
+                None => true,
+            },
+        )
+        .collect()
+}
+
 const BREAKING_LEAD_IN: &str = "**Breaking changes**";
 const CHANGES_LEAD_IN: &str = "**Changes**";
 
@@ -560,6 +584,34 @@ pub fn insert_notes(document: &str, version: &str, notes: &Notes) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn added_headings_counts_the_release_sections_a_commit_adds() {
+        let before = "# Releases\n\n## Unreleased\n\n- Kept.\n\n## v0.1.0\n\n- First.\n";
+        let added = |after: &str| added_headings(before, after);
+        // A release replaces `## Unreleased` with its own heading.
+        assert_eq!(
+            added("# Releases\n\n## v0.2.0\n\n- Kept.\n\n## v0.1.0\n\n- First.\n"),
+            ["v0.2.0"]
+        );
+        // A second copy of an existing heading, and a renamed one, count.
+        assert_eq!(
+            added(&format!("{before}\n## v0.1.0\n\n- Again.\n")),
+            ["v0.1.0"]
+        );
+        assert_eq!(
+            added("# Releases\n\n## Unreleased\n\n- Kept.\n\n## v0.1.1\n\n- First.\n"),
+            ["v0.1.1"]
+        );
+        // Other levels, headings in code blocks, and reordering add nothing.
+        assert!(added(&format!("{before}\n### v0.3.0\n\n# v0.4.0\n")).is_empty());
+        assert!(added(&format!("{before}\n```\n## v0.5.0\n```\n")).is_empty());
+        assert!(added_headings("## v0.1.0\n\n## v0.2.0\n", "## v0.2.0\n\n## v0.1.0\n").is_empty());
+        assert_eq!(
+            added_headings("", "## v0.1.0\n\n## v0.2.0\n"),
+            ["v0.1.0", "v0.2.0"]
+        );
+    }
 
     fn commit(sha: &str, subject: &str, body: &str) -> Commit {
         Commit {

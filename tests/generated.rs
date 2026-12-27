@@ -141,11 +141,11 @@ impl Fixture {
         fs::read_to_string(self.root().join("releases.md")).unwrap()
     }
 
-    /// Prepare the release as the release task does: generate, then commit
-    /// with the `Release:` trailer.
+    /// Prepare the release as the release task does: generate, then commit,
+    /// with no `Release:` trailer.
     fn release(&self, version: &str) -> String {
         self.call("releases:update", &[version]).unwrap();
-        self.commit(&[], &format!("Bump minor version.\n\nRelease: {version}"))
+        self.commit(&[], "Bump minor version.")
     }
 }
 
@@ -585,47 +585,99 @@ fn checks_that_only_release_commits_edit_the_document() {
     assert!(error.to_string().contains(": git merge-base"), "{error}");
 }
 
+const RELEASED: &str = "only a release commit may change it";
+const HAND_EDIT: &str = "revert that change";
+
+fn released() -> Value {
+    serde_json::json!({"changed": true, "curated": false, "release": true})
+}
+
+/// The notes `releases:update VERSION` would commit from `base`.
+fn generated_at(fixture: &Fixture, base: &str, version: &str) -> String {
+    fixture.git(&["reset", "--quiet", "--hard", base]);
+    fixture.call("releases:update", &[version]).unwrap();
+    let generated = fixture.releases();
+    fixture.git(&["reset", "--quiet", "--hard", base]);
+    generated
+}
+
 #[test]
-fn a_release_trailer_counts_only_on_generated_notes() {
+fn a_release_commit_adds_one_version_heading_with_the_generated_notes() {
     let fixture = Fixture::new(RELEASES);
     let base = fixture.git(&["rev-parse", "HEAD"]);
-    let forged_error = |fixture: &Fixture, base: &str, sha: &str| {
-        let error = fixture.call("releases:check", &[base]).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains(&sha[..12]), "{message}");
+    let generated = generated_at(&fixture, &base, "v0.2.0");
+
+    // The release task's commit, with no trailer, passes.
+    fixture.release("v0.2.0");
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        released()
+    );
+
+    // So does an earlier release commit, whose trailer names its heading.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    fixture.commit(
+        &[("releases.md", &generated)],
+        "Bump minor version.\n\nRelease: v0.2.0",
+    );
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        released()
+    );
+
+    // The heading's tag prefix is the manifest's.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    let prefixed = MANIFEST.replace(
+        "[package.metadata.bake.release]\n",
+        "[package.metadata.bake.release]\ntag-prefix = \"fixture-v\"\n",
+    );
+    let custom = fixture.commit(&[("Cargo.toml", &prefixed)], "Prefix the tags.");
+    fixture.release("fixture-v0.2.0");
+    assert_eq!(
+        fixture.call("releases:check", &[&custom]).unwrap(),
+        released()
+    );
+}
+
+#[test]
+fn a_commit_that_looks_like_a_release_but_is_not_one_is_refused() {
+    let fixture = Fixture::new(RELEASES);
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    let generated = generated_at(&fixture, &base, "v0.2.0");
+    let refused = |fixture: &Fixture, base: &str, sha: &str, reason: &str| {
+        let message = fixture
+            .call("releases:check", &[base])
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(RELEASED), "{message}");
+        assert!(!message.contains(HAND_EDIT), "{message}");
         assert!(
-            message.contains("a `Release:` trailer counts only"),
-            "{message}"
+            message.contains(&format!("{} {reason}", &sha[..12])),
+            "{reason}: {message}"
         );
     };
 
-    // A pull request's own commit with a forged trailer.
+    // A trailer on a commit that adds no heading, or deletes the document.
     let edited = format!("{RELEASES}- By hand.\n");
     let forged = fixture.commit(
         &[("releases.md", &edited)],
         "Edit the notes by hand. (#12)\n\nRelease: v0.2.0",
     );
-    forged_error(&fixture, &base, &forged);
-
-    // The squash of such a pull request on main, whose description carried the
-    // trailer, checked after the push against main's tip before it.
-    fixture.git(&["reset", "--quiet", "--hard", &base]);
-    let squash = fixture.commit(
-        &[("releases.md", &edited)],
-        "Edit the notes by hand. (#12)\n\nRelease: v0.2.0",
+    refused(
+        &fixture,
+        &base,
+        &forged,
+        "has a `Release:` trailer naming v0.2.0, but adds no release heading, `v` followed by a semantic version",
     );
-    forged_error(&fixture, &base, &squash);
-
-    // Generated notes with a hand edit elsewhere in the document.
     fixture.git(&["reset", "--quiet", "--hard", &base]);
-    fixture.call("releases:update", &["v0.2.0"]).unwrap();
-    let generated = fixture.releases();
-    let tampered = generated.replace("- First.", "- First, and more.");
-    let tampered = fixture.commit(
-        &[("releases.md", &tampered)],
-        "Bump minor version.\n\nRelease: v0.2.0",
+    fixture.git(&["rm", "--quiet", "releases.md"]);
+    let deleted = fixture.commit(&[], "Bump minor version.\n\nRelease: v0.2.0");
+    refused(
+        &fixture,
+        &base,
+        &deleted,
+        "has a `Release:` trailer naming v0.2.0, but adds no",
     );
-    forged_error(&fixture, &base, &tampered);
 
     // Generated notes under a trailer naming another version.
     fixture.git(&["reset", "--quiet", "--hard", &base]);
@@ -633,50 +685,274 @@ fn a_release_trailer_counts_only_on_generated_notes() {
         &[("releases.md", &generated)],
         "Bump minor version.\n\nRelease: v0.3.0",
     );
-    forged_error(&fixture, &base, &other);
-
-    // A trailer naming a version the document already has.
-    fixture.git(&["reset", "--quiet", "--hard", &base]);
-    let existing = fixture.commit(
-        &[("releases.md", &edited)],
-        "Bump minor version.\n\nRelease: v0.1.0",
+    refused(
+        &fixture,
+        &base,
+        &other,
+        "has a `Release:` trailer naming v0.3.0, but adds the `## v0.2.0` heading",
     );
-    forged_error(&fixture, &base, &existing);
 
-    // A trailer on a commit that deletes the document.
+    // Two release headings, even when one holds the generated notes.
     fixture.git(&["reset", "--quiet", "--hard", &base]);
-    fixture.git(&["rm", "--quiet", "releases.md"]);
-    let deleted = fixture.commit(&[], "Bump minor version.\n\nRelease: v0.2.0");
-    forged_error(&fixture, &base, &deleted);
+    let two = generated.replace("## v0.1.0", "## v0.1.1\n\n- Also.\n\n## v0.1.0");
+    let several = fixture.commit(&[("releases.md", &two)], "Bump minor version.");
+    refused(
+        &fixture,
+        &base,
+        &several,
+        "adds 2 release headings, `## v0.2.0`, `## v0.1.1`, where a release adds one",
+    );
 
-    // A trailer with nothing to release since the previous tag.
+    // A heading that is not the tag prefix and a semantic version, under a
+    // trailer naming it, even with the notes releases:update writes for it,
+    // which passed before release commits were recognized by their heading.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    fixture.call("releases:update", &["Next"]).unwrap();
+    let next = fixture.commit(&[], "Bump minor version.\n\nRelease: Next");
+    refused(
+        &fixture,
+        &base,
+        &next,
+        "has a `Release:` trailer naming Next, but adds no release heading, `v` followed by a semantic version",
+    );
+
+    // Several trailers are listed, and each must name the heading.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    let trailers = fixture.commit(
+        &[("releases.md", &generated)],
+        "Bump minor version.\n\nRelease: v0.2.0\nRelease: v0.2.1",
+    );
+    refused(
+        &fixture,
+        &base,
+        &trailers,
+        "has a `Release:` trailer naming v0.2.1, but adds the `## v0.2.0` heading",
+    );
+
+    // A version that is not above a release tag reachable from the parent,
+    // even by its build metadata alone.
+    for heading in ["v0.0.9", "v0.1.0", "v0.1.0+again"] {
+        fixture.git(&["reset", "--quiet", "--hard", &base]);
+        let lower = format!("{RELEASES}\n## {heading}\n\n- Again.\n");
+        let lower = fixture.commit(&[("releases.md", &lower)], "Bump minor version.");
+        refused(
+            &fixture,
+            &base,
+            &lower,
+            &format!("adds `## {heading}`, which is not above the v0.1.0 tag"),
+        );
+    }
+
+    // A section that is not tagged blocks only its own version: a later
+    // release below it passes, and a second copy of it cannot be generated.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    let stray = generated.replacen("## v0.2.0", "## v9.0.0", 1);
+    let stray = fixture.commit(&[("releases.md", &stray)], "Add a stray section.");
+    fixture.release("v0.2.0");
+    assert_eq!(
+        fixture.call("releases:check", &[&stray]).unwrap(),
+        released()
+    );
+    fixture.git(&["reset", "--quiet", "--hard", &stray]);
+    let copy = format!("{}\n## v9.0.0\n\n- Again.\n", fixture.releases());
+    let copied = fixture.commit(&[("releases.md", &copy)], "Bump major version.");
+    refused(
+        &fixture,
+        &stray,
+        &copied,
+        "adds `## v9.0.0`, but the notes for v9.0.0 cannot be generated from the history of its first parent: release heading \"v9.0.0\" already exists",
+    );
+
+    // A document that is not UTF-8 is not byte for byte the generated one.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    let mut bytes = generated.clone().into_bytes();
+    bytes.extend_from_slice(b"\xff\n");
+    fs::write(fixture.root().join("releases.md"), bytes).unwrap();
+    let invalid = fixture.commit(&[], "Bump minor version.");
+    refused(
+        &fixture,
+        &base,
+        &invalid,
+        "adds `## v0.2.0`, but releases.md is not valid UTF-8",
+    );
+
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    fixture.git(&["tag", "v0.3.0"]);
+    let behind = fixture.commit(&[("releases.md", &generated)], "Bump minor version.");
+    refused(
+        &fixture,
+        &base,
+        &behind,
+        "adds `## v0.2.0`, which is not above the v0.3.0 tag",
+    );
+    fixture.git(&["tag", "--delete", "v0.3.0"]);
+
+    // The same notes with other line endings, or another file mode.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    let crlf = fixture.commit(
+        &[("releases.md", &generated.replace('\n', "\r\n"))],
+        "Bump minor version.",
+    );
+    refused(
+        &fixture,
+        &base,
+        &crlf,
+        "adds `## v0.2.0`, but releases.md differs from what `releases:update v0.2.0` writes from the history of its first parent: its line endings or final newline differ",
+    );
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    fixture.write("releases.md", &generated);
+    fixture.git(&["add", "releases.md"]);
+    fixture.git(&["update-index", "--chmod=+x", "releases.md"]);
+    fixture.git(&["commit", "--quiet", "--message", "Bump minor version."]);
+    let executable = fixture.git(&["rev-parse", "HEAD"]);
+    refused(
+        &fixture,
+        &base,
+        &executable,
+        "adds `## v0.2.0`, but it gives releases.md the mode 100755, where a release keeps the document's mode, or creates it as a regular file",
+    );
+
+    // A heading without the manifest's tag prefix is no release heading: a
+    // hand edit, refused as a release under a trailer naming it.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    let prefixed = MANIFEST.replace(
+        "[package.metadata.bake.release]\n",
+        "[package.metadata.bake.release]\ntag-prefix = \"fixture-v\"\n",
+    );
+    let custom = fixture.commit(&[("Cargo.toml", &prefixed)], "Prefix the tags.");
+    fixture.call("releases:update", &["v0.2.0"]).unwrap();
+    let unprefixed = fixture.commit(&[], "Bump minor version.\n\nRelease: v0.2.0");
+    refused(
+        &fixture,
+        &custom,
+        &unprefixed,
+        "has a `Release:` trailer naming v0.2.0, but adds no release heading, `fixture-v` followed by a semantic version",
+    );
+
+    // With an empty tag prefix, a release heading is a semantic version alone.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    let bare_versions = MANIFEST.replace(
+        "[package.metadata.bake.release]\n",
+        "[package.metadata.bake.release]\ntag-prefix = \"\"\n",
+    );
+    let unprefixed = fixture.commit(&[("Cargo.toml", &bare_versions)], "Drop the tag prefix.");
+    let forged = fixture.commit(
+        &[("releases.md", &edited)],
+        "Edit the notes by hand. (#12)\n\nRelease: 0.2.0",
+    );
+    refused(
+        &fixture,
+        &unprefixed,
+        &forged,
+        "has a `Release:` trailer naming 0.2.0, but adds no release heading, a semantic version",
+    );
+
+    // Generated notes with a hand edit elsewhere in the document.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    let tampered = generated.replace("- First.", "- First, and more.");
+    let tampered = fixture.commit(&[("releases.md", &tampered)], "Bump minor version.");
+    refused(
+        &fixture,
+        &base,
+        &tampered,
+        "adds `## v0.2.0`, but releases.md differs from what `releases:update v0.2.0` writes from the history of its first parent: line",
+    );
+
+    // A heading with nothing to release since the previous tag.
     fixture.git(&["reset", "--quiet", "--hard", &base]);
     fixture.git(&["tag", "v0.1.5"]);
-    let empty = fixture.commit(
-        &[("releases.md", &edited)],
-        "Bump minor version.\n\nRelease: v0.2.0",
+    let empty = fixture.commit(&[("releases.md", &generated)], "Bump minor version.");
+    refused(
+        &fixture,
+        &base,
+        &empty,
+        "adds `## v0.2.0`, but the notes for v0.2.0 cannot be generated from the history of its first parent: no commits in the release scope since v0.1.5",
     );
-    forged_error(&fixture, &base, &empty);
     fixture.git(&["tag", "--delete", "v0.1.5"]);
 
-    // A trailer on a commit that adds the document, whose parent has none.
+    // A parent whose document is not UTF-8, so the history of its curated
+    // breaking changes cannot be read.
+    fixture.git(&["reset", "--quiet", "--hard", &base]);
+    fs::write(
+        fixture.root().join("releases.md"),
+        b"# Releases \xff\n\n## Unreleased\n\n**Breaking changes**\n\n- Breaks.\n",
+    )
+    .unwrap();
+    let unreadable = fixture.commit(&[], "Curate the notes.");
+    let release = fixture.commit(
+        &[("releases.md", "# Releases\n\n## v0.2.0\n\n- Breaks.\n")],
+        "Bump minor version.",
+    );
+    refused(
+        &fixture,
+        &unreadable,
+        &release,
+        "adds `## v0.2.0`, but the notes for v0.2.0 cannot be generated from the history of its first parent: releases.md has a curated Breaking changes list, but its history cannot be read",
+    );
+
+    // A commit that creates the document with notes other than the generated
+    // ones, which a missing document gives.
     let bare = Fixture::empty();
     let start = bare.commit(&[("Cargo.toml", MANIFEST)], "Initial commit.");
-    let added = bare.commit(
-        &[("releases.md", RELEASES)],
-        "Bump minor version.\n\nRelease: v0.1.0",
+    let added = bare.commit(&[("releases.md", RELEASES)], "Bump minor version.");
+    refused(
+        &bare,
+        &start,
+        &added,
+        "adds `## v0.1.0`, but releases.md differs from what `releases:update v0.1.0` writes from the history of its first parent: line",
     );
-    forged_error(&bare, &start, &added);
+}
 
-    // The real release passes, until the manifest it is judged by is broken.
+#[test]
+fn hand_edits_and_unreadable_manifests_are_reported_as_such() {
+    let fixture = Fixture::new(RELEASES);
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    let message = |fixture: &Fixture| {
+        fixture
+            .call("releases:check", &[&base])
+            .unwrap_err()
+            .to_string()
+    };
+
+    // A hand edit that adds no heading and has no trailer gets only the
+    // curation advice.
+    let edited = format!("{RELEASES}- By hand.\n");
+    let edit = fixture.commit(&[("releases.md", &edited)], "Edit the notes by hand. (#12)");
+    let error = message(&fixture);
+    assert!(
+        error.contains(&format!("but {} changes more: {HAND_EDIT}", &edit[..12])),
+        "{error}"
+    );
+    assert!(!error.contains(RELEASED), "{error}");
+
+    // With a failed release after it, both are reported.
+    let generated = "# Releases\n\n## v0.2.0\n\n- Made up.\n\n## v0.1.0\n\n- First.\n- By hand.\n";
+    let release = fixture.commit(&[("releases.md", generated)], "Bump minor version.");
+    let error = message(&fixture);
+    assert!(error.contains(RELEASED), "{error}");
+    assert!(
+        error.contains(&format!("; {} adds `## v0.2.0`", &release[..12])),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("but {} changes more: {HAND_EDIT}", &edit[..12])),
+        "{error}"
+    );
+
+    // The tag prefix comes from the checked-out manifest, so a broken one
+    // fails the check rather than counting as a hand edit.
     fixture.git(&["reset", "--quiet", "--hard", &base]);
     let release = fixture.release("v0.2.0");
-    assert_eq!(
-        fixture.call("releases:check", &[&base]).unwrap(),
-        serde_json::json!({"changed": true, "curated": false, "release": true})
-    );
     fixture.write("Cargo.toml", "[package\n");
-    forged_error(&fixture, &base, &release);
+    let error = message(&fixture);
+    assert!(
+        error.contains(&format!(
+            "releases:check reads the tag prefix from the checked-out manifest to judge {}, which adds a `##` heading or has a `Release:` trailer: could not parse",
+            &release[..12]
+        )),
+        "{error}"
+    );
+    assert!(!error.contains(HAND_EDIT), "{error}");
 }
 
 #[test]
@@ -1010,8 +1286,10 @@ fn checks_allow_pull_requests_to_change_only_the_unreleased_body() {
         let fails = |fixture: &Fixture, culprit: &str| {
             let error = fixture.call("releases:check", &[&base]).unwrap_err();
             let message = error.to_string();
+            // A commit that adds a version heading is refused as a release, any other as a hand edit.
             assert!(
-                message.contains(&format!("but {culprit} changes more")),
+                message.contains(&format!("but {culprit} changes more"))
+                    || message.contains(&format!("; {culprit} adds")),
                 "{ending:?}: {message}"
             );
         };
@@ -1368,12 +1646,19 @@ fn a_first_release_commit_may_create_the_document() {
         &[("releases.md", "## v0.1.0\n\n- By hand.\n")],
         "Bump minor version.\n\nRelease: v0.1.0",
     );
-    for sha in [executable, by_hand] {
+    for (sha, reason) in [
+        (executable, "but it gives releases.md the mode 100755"),
+        (
+            by_hand,
+            "but releases.md differs from what `releases:update v0.1.0` writes",
+        ),
+    ] {
         let error = fixture
             .call("releases:check", &[&base, "--head", &sha])
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(
-            error.to_string().contains(&sha[..12]) && error.to_string().contains("trailer counts"),
+            error.contains(&format!("{} adds `## v0.1.0`, {reason}", &sha[..12])),
             "{error}"
         );
     }
