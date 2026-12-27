@@ -31,7 +31,11 @@ fn persist_file(temporary: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 }
 
 trait UpdateIo {
-    fn create_temporary(&mut self, directory: &Path) -> io::Result<tempfile::NamedTempFile>;
+    fn create_temporary(
+        &mut self,
+        directory: &Path,
+        exists: bool,
+    ) -> io::Result<tempfile::NamedTempFile>;
     fn write(&mut self, file: &mut File, contents: &[u8]) -> io::Result<()>;
     fn permissions(&mut self, path: &Path) -> io::Result<Permissions>;
     fn set_permissions(&mut self, file: &File, permissions: Permissions) -> io::Result<()>;
@@ -42,13 +46,21 @@ trait UpdateIo {
 struct SystemUpdateIo;
 
 impl UpdateIo for SystemUpdateIo {
-    fn create_temporary(&mut self, directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+    fn create_temporary(
+        &mut self,
+        directory: &Path,
+        exists: bool,
+    ) -> io::Result<tempfile::NamedTempFile> {
         let mut builder = tempfile::Builder::new();
-        // Created as any new file is, so that a document the update creates is
-        // not left readable by its owner alone; an existing one's permissions
-        // replace these.
+        // A document the update creates has the permissions of any new file,
+        // not those of a temporary one, which only its owner may read; one
+        // that replaces a document takes that document's permissions.
         #[cfg(unix)]
-        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        if !exists {
+            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        }
+        #[cfg(not(unix))]
+        let _ = exists;
         builder.tempfile_in(directory)
     }
 
@@ -83,7 +95,7 @@ fn update_file_with(
     exists: bool,
     operations: &mut impl UpdateIo,
 ) -> Result<()> {
-    let mut temporary = operations.create_temporary(directory)?;
+    let mut temporary = operations.create_temporary(directory, exists)?;
     operations.write(temporary.as_file_mut(), updated.as_bytes())?;
     if exists {
         let permissions = operations.permissions(path)?;
@@ -399,11 +411,18 @@ pub fn verify(
 /// message carries a copied or forged trailer does not.
 fn writes_generated_notes(context: &Context, sha: &str, version: &str, path: &str) -> bool {
     let parent = format!("{sha}^1");
-    let mode = |revision: &str| history::mode_at(context, revision, path);
-    if !keeps_mode(mode(&parent), mode(sha)) {
+    let entry = |revision: &str| history::entry_at(context, revision, path);
+    let (Some(before), Some(after)) = (entry(&parent), entry(sha)) else {
+        return false;
+    };
+    if !keeps_mode(history::mode(&before), history::mode(&after)) {
         return false;
     }
-    let expected = history::file_or_empty_at(context, &parent, path).and_then(|document| {
+    let document = match before.as_str() {
+        "" => Ok(String::new()),
+        _ => history::file_at(context, &parent, path),
+    };
+    let expected = document.and_then(|document| {
         let options = Options::default();
         let generated = generate(context, Some(version), &parent, options, &document, path)?;
         insert_notes(&document, version, &generated.require_commits()?.notes)
@@ -414,10 +433,9 @@ fn writes_generated_notes(context: &Context, sha: &str, version: &str, path: &st
 
 /// Whether a change from a document of mode `before` to one of mode `after`,
 /// each empty when there is no document, keeps its mode or creates it as a
-/// regular file, as a release or a curation may. `None` is a revision that
-/// cannot be read.
-fn keeps_mode(before: Option<String>, after: Option<String>) -> bool {
-    matches!((before, after), (Some(before), Some(after)) if before == after || before.is_empty() && after == history::REGULAR_FILE)
+/// regular file, as a release or a curation may.
+fn keeps_mode(before: &str, after: &str) -> bool {
+    before == after || before.is_empty() && after == history::REGULAR_FILE
 }
 
 /// Whether the document `after` differs from `before` only in the body of its
@@ -438,8 +456,8 @@ fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
 /// `**Breaking changes**` and `**Changes**` lead-ins, each followed by one
 /// `-` bullet list of single-paragraph items without raw HTML. A missing
 /// document counts as empty, so a release commit may create it, and so may a
-/// curation, as a regular file holding only the `## Unreleased` section with
-/// `\n` line endings. Unless a release
+/// curation, as a regular file holding only the `## Unreleased` section,
+/// beginning with its heading, with `\n` line endings. Unless a release
 /// commit is among them, the change as a whole must be such a curation too,
 /// which catches an edit made in a merge. A release commit carries a
 /// `Release: VERSION` trailer and writes exactly the notes generated for
@@ -470,14 +488,21 @@ pub fn check(
     let merge_base = history::merge_base(context, &base, &head)?;
     let editors = history::editors(context, &base, &head, &path)?;
     let entry = |revision: &str| history::entry_at(context, revision, &path);
-    let mode = |revision: &str| history::mode_at(context, revision, &path);
-    let document = |revision: &str| match entry(revision).as_deref() {
-        Some("") => Some(String::new()),
-        _ => history::document_at(context, revision, &path),
+    // The document's mode and text, each empty when it does not exist, the
+    // text `None` when it is not UTF-8; `None` when the revision cannot be read.
+    let document = |revision: &str| {
+        let entry = entry(revision)?;
+        let text = match entry.as_str() {
+            "" => Some(String::new()),
+            _ => history::document_at(context, revision, &path),
+        };
+        Some((history::mode(&entry).to_owned(), text))
     };
-    let curates = |before: &str, after: &str| {
-        keeps_mode(mode(before), mode(after))
-            && curates_unreleased(&document(before), &document(after))
+    let curates = |before: &str, after: &str| match (document(before), document(after)) {
+        (Some((before_mode, before)), Some((after_mode, after))) => {
+            keeps_mode(&before_mode, &after_mode) && curates_unreleased(&before, &after)
+        }
+        _ => false,
     };
     let changed = entry(&merge_base) != entry(&head);
     let (mut releases, mut edits) = (0, Vec::new());
@@ -505,7 +530,7 @@ pub fn check(
             ""
         };
         return Err(Error::new(format!(
-            "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section just before the first `##` heading, or creating the file holding only that section, or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one `-` bullet list, then an optional `**Changes**` lead-in and one `-` bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
+            "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section just before the first `##` heading, or creating the file holding only that section, as a regular file with `\\n` line endings that begins with its heading, or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one `-` bullet list, then an optional `**Changes**` lead-in and one `-` bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
         )));
     }
     bake::value(BTreeMap::from([
@@ -561,9 +586,13 @@ mod tests {
     }
 
     impl UpdateIo for FailingUpdateIo {
-        fn create_temporary(&mut self, directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+        fn create_temporary(
+            &mut self,
+            directory: &Path,
+            exists: bool,
+        ) -> io::Result<tempfile::NamedTempFile> {
             self.fail_if(UpdateOperation::CreateTemporary)?;
-            self.system.create_temporary(directory)
+            self.system.create_temporary(directory, exists)
         }
 
         fn write(&mut self, file: &mut File, contents: &[u8]) -> io::Result<()> {

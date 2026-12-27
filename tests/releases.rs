@@ -150,12 +150,20 @@ fn tasks_read_a_custom_document_and_report_missing_files() {
     for (task, arguments) in [
         ("releases:notes", ["v1", "--path", "missing.md"]),
         ("releases:notes", ["v2", "--path", "changes.md"]),
-        ("releases:update", ["v2", "--path", "missing.md"]),
         ("releases:update", ["v2", "--path", "invalid.md"]),
-        ("releases:notes", ["Unreleased", "--path", "invalid.md"]),
     ] {
         assert!(context.call(task, &arguments).is_err(), "{arguments:?}");
     }
+    // The preview reads an existing document before the history it lacks here.
+    let error = context
+        .call("releases:notes", &["Unreleased", "--path", "invalid.md"])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid.md: stream did not contain valid UTF-8"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -101,12 +101,10 @@ pub(crate) fn entry_at(context: &Context, revision: &str, path: &str) -> Option<
     git_text(context, &["ls-tree", revision, "--", &format!("./{path}")]).ok()
 }
 
-/// The mode of the file in `revision`, such as [`REGULAR_FILE`], as
-/// [`entry_at`] gives it: empty when the file does not exist there, and `None`
-/// when the revision cannot be read.
-pub(crate) fn mode_at(context: &Context, revision: &str, path: &str) -> Option<String> {
-    entry_at(context, revision, path)
-        .map(|entry| entry.split(' ').next().unwrap_or_default().to_owned())
+/// The mode, such as [`REGULAR_FILE`], of a file's `entry` as [`entry_at`]
+/// gives it: empty when the file does not exist.
+pub(crate) fn mode(entry: &str) -> &str {
+    entry.split(' ').next().unwrap_or_default()
 }
 
 /// The commits reachable from `head` but not `base`, other than merges, that

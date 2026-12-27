@@ -1389,7 +1389,7 @@ fn an_update_reports_a_document_it_cannot_create() {
         )
         .unwrap_err();
     assert!(!fixture.root().join("missing").exists(), "{error}");
-    // A dangling symlink is followed, not replaced.
+    // A dangling symlink is an error, and stays as it is.
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("elsewhere.md", fixture.root().join("releases.md")).unwrap();
@@ -1438,6 +1438,7 @@ fn a_pull_request_can_create_the_document_with_only_a_curated_unreleased_section
         "## Unreleased\n\nProse.\n",
         "## Unreleased\r\n\r\n- A.\r\n",
         "## Unreleased\n\n- A.\n\n## v0.0.1\n",
+        "\n## Unreleased\n\n- A.\n",
         "executable",
     ];
     if cfg!(unix) {
@@ -1471,4 +1472,84 @@ fn a_pull_request_can_create_the_document_with_only_a_curated_unreleased_section
         fixture.git(&["branch", "--quiet", "--delete", "--force", "wrong"]);
     }
     assert_eq!(mode(&fixture, "main"), "100644");
+}
+
+#[test]
+fn a_document_is_created_only_where_none_was() {
+    // Deleting a document and creating it again is refused at the deletion.
+    let fixture = Fixture::new(RELEASES);
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&["rm", "--quiet", "releases.md"]);
+    fixture.git(&["commit", "--quiet", "--message", "Remove the notes. (#7)"]);
+    let deletion = fixture.git(&["rev-parse", "HEAD"]);
+    let creation = fixture.commit(
+        &[("releases.md", "## Unreleased\n")],
+        "Create the notes. (#8)",
+    );
+    let error = fixture.call("releases:check", &[&base]).unwrap_err();
+    assert!(
+        error.to_string().contains(&deletion[..12]) && !error.to_string().contains(&creation[..12]),
+        "{error}"
+    );
+
+    // So is a deletion made in a merge, which the change as a whole shows.
+    fixture.git(&["switch", "--quiet", "--create", "side", &base]);
+    fixture.commit(&[("src/side.rs", "// Side.\n")], "Add a side. (#9)");
+    fixture.git(&["switch", "--quiet", "--create", "merged", &base]);
+    fixture.git(&["merge", "--quiet", "--no-ff", "--no-commit", "side"]);
+    fixture.git(&["rm", "--quiet", "releases.md"]);
+    fixture.git(&["commit", "--quiet", "--no-edit"]);
+    fixture.commit(
+        &[("releases.md", "## Unreleased\n")],
+        "Create the notes. (#8)",
+    );
+    let error = fixture.call("releases:check", &[&base]).unwrap_err();
+    assert!(
+        error.to_string().contains("but a merge changes more"),
+        "{error}"
+    );
+
+    // So is a creation by a root commit, which has no parent to compare with,
+    // merged in from an unrelated history, even with a `Release:` trailer.
+    fixture.git(&["switch", "--quiet", "--orphan", "unrelated"]);
+    let root = fixture.commit(
+        &[("releases.md", "## Unreleased\n")],
+        "Bump minor version.\n\nRelease: v0.2.0",
+    );
+    fixture.git(&["switch", "--quiet", "--force", "--create", "joined", &base]);
+    fixture.git(&["rm", "--quiet", "releases.md"]);
+    fixture.git(&["commit", "--quiet", "--message", "Remove the notes. (#7)"]);
+    fixture.git(&[
+        "merge",
+        "--quiet",
+        "--no-edit",
+        "--allow-unrelated-histories",
+        "unrelated",
+    ]);
+    let error = fixture.call("releases:check", &[&base]).unwrap_err();
+    assert!(error.to_string().contains(&root[..12]), "{error}");
+
+    // A creation, a curation and a release in one pull request pass.
+    let (fixture, base) = unreleased_project();
+    fixture.commit(
+        &[("releases.md", "## Unreleased\n")],
+        "Create the notes. (#3)",
+    );
+    fixture.commit(
+        &[(
+            "releases.md",
+            "## Unreleased\n\n**Breaking changes**\n\n- None.\n",
+        )],
+        "Curate the notes. (#4)",
+    );
+    fixture.release("v0.1.0");
+    assert!(
+        fixture
+            .releases()
+            .starts_with("## v0.1.0\n\n**Breaking changes**\n\n- None.\n\n")
+    );
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        serde_json::json!({"changed": true, "curated": false, "release": true})
+    );
 }
