@@ -1,5 +1,9 @@
 # Releases
 
+## v0.3.15
+
+- Recognize a release commit by the one version heading it adds to `releases.md`, so that `releases:check` accepts a release with no `Release:` trailer. ([#52](https://github.com/base-rs/bake-releases/pull/52))
+
 ## v0.3.14
 
 - Count a missing releases.md as empty, so that a project's first release, or a curation of its notes before it, can create the file. ([#50](https://github.com/base-rs/bake-releases/pull/50))
