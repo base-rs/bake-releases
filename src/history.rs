@@ -225,7 +225,9 @@ pub(crate) fn merge_base(context: &Context, base: &str, head: &str) -> Result<St
 }
 
 /// The commits on the first-parent history of `range`, newest first, that
-/// touch `scope`. Release commits are skipped.
+/// touch `scope`. Commits with a `Release:` trailer, which release commits made
+/// by `bake-cargo` before 0.15 carry, are skipped; a later release commit is
+/// outside the range once its tag names it.
 pub(crate) fn commits(context: &Context, range: &str, scope: &[String]) -> Result<Vec<Commit>> {
     let format = "--format=format:%H%x1f%s%x1f%(trailers:key=Release,valueonly)%x1f%b%x1e";
     let mut arguments = vec![
