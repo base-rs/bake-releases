@@ -152,6 +152,7 @@ fn tasks_read_a_custom_document_and_report_missing_files() {
         ("releases:notes", ["v2", "--path", "changes.md"]),
         ("releases:update", ["v2", "--path", "missing.md"]),
         ("releases:update", ["v2", "--path", "invalid.md"]),
+        ("releases:notes", ["Unreleased", "--path", "invalid.md"]),
     ] {
         assert!(context.call(task, &arguments).is_err(), "{arguments:?}");
     }

@@ -68,9 +68,22 @@ pub(crate) fn resolve(context: &Context, revision: &str) -> Result<String> {
     .to_owned())
 }
 
+/// The mode of a regular file that is not executable, the only mode with
+/// which a release or a curation may create the release document.
+pub(crate) const REGULAR_FILE: &str = "100644";
+
 /// Read a file, relative to the project root, as it is in `revision`.
 pub(crate) fn file_at(context: &Context, revision: &str, path: &str) -> Result<String> {
     git_text(context, &["show", &format!("{revision}:./{path}")])
+}
+
+/// Read a file as [`file_at`] does, or give an empty one when it does not
+/// exist in `revision`, as a release document does before the first release.
+pub(crate) fn file_or_empty_at(context: &Context, revision: &str, path: &str) -> Result<String> {
+    match entry_at(context, revision, path).as_deref() {
+        Some("") => Ok(String::new()),
+        _ => file_at(context, revision, path),
+    }
 }
 
 /// The file, relative to the project root, as it is in `revision`, when it
@@ -86,6 +99,14 @@ pub(crate) fn document_at(context: &Context, revision: &str, path: &str) -> Opti
 /// Empty when the file does not exist there.
 pub(crate) fn entry_at(context: &Context, revision: &str, path: &str) -> Option<String> {
     git_text(context, &["ls-tree", revision, "--", &format!("./{path}")]).ok()
+}
+
+/// The mode of the file in `revision`, such as [`REGULAR_FILE`], as
+/// [`entry_at`] gives it: empty when the file does not exist there, and `None`
+/// when the revision cannot be read.
+pub(crate) fn mode_at(context: &Context, revision: &str, path: &str) -> Option<String> {
+    entry_at(context, revision, path)
+        .map(|entry| entry.split(' ').next().unwrap_or_default().to_owned())
 }
 
 /// The commits reachable from `head` but not `base`, other than merges, that
