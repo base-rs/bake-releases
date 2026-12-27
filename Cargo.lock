@@ -53,9 +53,9 @@ dependencies = [
 
 [[package]]
 name = "bake-cargo"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c15af1300ef0852e474e424fa00ec830cfd1bbdeb6e800f8821d5af08a852167"
+checksum = "5a7ff4ad44fd5839e2fffeee616cb34227facd2384b1c80ea22124f41841cd74"
 dependencies = [
  "bake",
  "bake-license",
@@ -175,9 +175,9 @@ dependencies = [
 
 [[package]]
 name = "base-project"
-version = "0.1.16"
+version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "829375f3917d393172f9617876f28e7eed70907b2a72ab8744e2b5699b572a69"
+checksum = "5794b640186f212745f7d214d4b95aaba43a7ee667dbf294f90d04eb6e09465c"
 dependencies = [
  "bake",
  "bake-agent-context",
@@ -189,6 +189,8 @@ dependencies = [
  "bake-test",
  "base-design",
  "base-security",
+ "ra-ap-rustc_lexer",
+ "toml_edit",
 ]
 
 [[package]]
@@ -258,7 +260,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -646,7 +648,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -809,7 +811,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
