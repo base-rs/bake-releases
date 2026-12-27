@@ -31,7 +31,11 @@ fn persist_file(temporary: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 }
 
 trait UpdateIo {
-    fn create_temporary(&mut self, directory: &Path) -> io::Result<tempfile::NamedTempFile>;
+    fn create_temporary(
+        &mut self,
+        directory: &Path,
+        exists: bool,
+    ) -> io::Result<tempfile::NamedTempFile>;
     fn write(&mut self, file: &mut File, contents: &[u8]) -> io::Result<()>;
     fn permissions(&mut self, path: &Path) -> io::Result<Permissions>;
     fn set_permissions(&mut self, file: &File, permissions: Permissions) -> io::Result<()>;
@@ -42,8 +46,22 @@ trait UpdateIo {
 struct SystemUpdateIo;
 
 impl UpdateIo for SystemUpdateIo {
-    fn create_temporary(&mut self, directory: &Path) -> io::Result<tempfile::NamedTempFile> {
-        tempfile::NamedTempFile::new_in(directory)
+    fn create_temporary(
+        &mut self,
+        directory: &Path,
+        exists: bool,
+    ) -> io::Result<tempfile::NamedTempFile> {
+        let mut builder = tempfile::Builder::new();
+        // A document the update creates has the permissions of any new file,
+        // not those of a temporary one, which only its owner may read; one
+        // that replaces a document takes that document's permissions.
+        #[cfg(unix)]
+        if !exists {
+            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        }
+        #[cfg(not(unix))]
+        let _ = exists;
+        builder.tempfile_in(directory)
     }
 
     fn write(&mut self, file: &mut File, contents: &[u8]) -> io::Result<()> {
@@ -67,16 +85,22 @@ impl UpdateIo for SystemUpdateIo {
     }
 }
 
+/// Write `updated` to `path` through a synchronized temporary file in
+/// `directory`, keeping the permissions of the file it replaces when it
+/// `exists`.
 fn update_file_with(
     directory: &Path,
     path: &Path,
     updated: &str,
+    exists: bool,
     operations: &mut impl UpdateIo,
 ) -> Result<()> {
-    let mut temporary = operations.create_temporary(directory)?;
+    let mut temporary = operations.create_temporary(directory, exists)?;
     operations.write(temporary.as_file_mut(), updated.as_bytes())?;
-    let permissions = operations.permissions(path)?;
-    operations.set_permissions(temporary.as_file(), permissions)?;
+    if exists {
+        let permissions = operations.permissions(path)?;
+        operations.set_permissions(temporary.as_file(), permissions)?;
+    }
     operations.sync_all(temporary.as_file())?;
     operations.persist(temporary, path)?;
     Ok(())
@@ -174,9 +198,16 @@ fn read_document(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|error| Error::new(format!("{}: {error}", path.display())))
 }
 
+/// Whether nothing is at `path`, not even a dangling symlink: a project
+/// creates its release document at its first release, so until then it counts
+/// as empty.
+fn is_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
 /// Extract the Markdown body beneath an exact release heading. `Unreleased`
 /// previews the next version's notes, generated from Git history, without
-/// writing anything.
+/// writing anything; a missing document counts as empty for it.
 #[bake::task]
 #[allow(clippy::too_many_arguments)]
 pub fn notes(
@@ -196,8 +227,13 @@ pub fn notes(
     #[bake(help = "Repository URL for links; by default, the manifest's `repository`.")]
     repository: Option<String>,
 ) -> Result<String> {
-    let document = read_document(&context.root().join(&path))?;
     if version == "Unreleased" {
+        let document = context.root().join(&path);
+        let document = if is_missing(&document) {
+            String::new()
+        } else {
+            read_document(&document)?
+        };
         let options = Options {
             since,
             scope,
@@ -209,11 +245,13 @@ pub fn notes(
         let kept = extract_notes(&document, "Unreleased").unwrap_or_default();
         return Ok(generated.notes.render(kept));
     }
+    let document = read_document(&context.root().join(&path))?;
     Ok(extract_notes(&document, &version)?.to_owned())
 }
 
 /// Write the `## VERSION` section, generated from the commits since the previous
-/// release tag, keeping the body of any `## Unreleased` section.
+/// release tag, keeping the body of any `## Unreleased` section. A missing
+/// document counts as empty, so a project's first release creates it.
 #[bake::task]
 #[allow(clippy::too_many_arguments)]
 pub fn update(
@@ -230,8 +268,15 @@ pub fn update(
     repository: Option<String>,
 ) -> Result<()> {
     let relative = history_path(context, &path);
-    let path = context.root().join(path).canonicalize()?;
-    let document = fs::read_to_string(&path)?;
+    let path = context.root().join(path);
+    let exists = !is_missing(&path);
+    let (path, document) = if exists {
+        let path = path.canonicalize()?;
+        let document = fs::read_to_string(&path)?;
+        (path, document)
+    } else {
+        (path, String::new())
+    };
     let options = Options {
         since,
         scope,
@@ -249,7 +294,7 @@ pub fn update(
     .require_commits()?;
     let updated = insert_notes(&document, &version, &generated.notes)?;
     let directory = path.parent().unwrap_or(path.as_path());
-    update_file_with(directory, &path, &updated, &mut SystemUpdateIo)
+    update_file_with(directory, &path, &updated, exists, &mut SystemUpdateIo)
 }
 
 /// List the commits that the next release's notes would describe, newest first.
@@ -311,7 +356,8 @@ fn first_difference(expected: &str, committed: &str) -> String {
 
 /// Check that the `## VERSION` section committed in `sha` is the one generated
 /// from the history of its first parent, which for a merge candidate is the
-/// target branch.
+/// target branch. A document missing from the parent counts as empty, as at a
+/// project's first release.
 #[bake::task]
 #[allow(clippy::too_many_arguments)]
 pub fn verify(
@@ -337,7 +383,7 @@ pub fn verify(
         exclude,
         repository,
     };
-    let document = history::file_at(context, &parent, &path)?;
+    let document = history::file_or_empty_at(context, &parent, &path)?;
     let generated =
         generate(context, Some(&version), &parent, options, &document, &path)?.require_commits()?;
     let regenerated = insert_notes(&document, &version, &generated.notes)?;
@@ -360,22 +406,88 @@ pub fn verify(
 
 /// Whether `sha`, whose `Release:` trailer names `version`, leaves `path` exactly
 /// as `releases:update VERSION`, with the options the release hook uses, writes
-/// it from the history of the commit's first parent. A hand edit whose message
-/// carries a copied or forged trailer does not.
-fn writes_generated_notes(context: &Context, sha: &str, version: &str, path: &str) -> bool {
-    let parent = format!("{sha}^1");
-    let expected = history::file_at(context, &parent, path).and_then(|document| {
+/// it from the history of the commit's first parent, keeping its mode, or
+/// creating it as a regular file when the parent has none. A hand edit whose
+/// message carries a copied or forged trailer does not.
+fn writes_generated_notes(
+    context: &Context,
+    version: &str,
+    path: &str,
+    before: &Entry,
+    after: &Entry,
+) -> bool {
+    let (parent, sha) = (&before.revision, &after.revision);
+    if !keeps_mode(before.mode(), after.mode()) {
+        return false;
+    }
+    let document = match before.entry.as_str() {
+        "" => Ok(String::new()),
+        _ => history::file_at(context, parent, path),
+    };
+    let expected = document.and_then(|document| {
         let options = Options::default();
-        let generated = generate(context, Some(version), &parent, options, &document, path)?;
+        let generated = generate(context, Some(version), parent, options, &document, path)?;
         insert_notes(&document, version, &generated.require_commits()?.notes)
     });
     let committed = history::file_at(context, sha, path);
     matches!((expected, committed), (Ok(expected), Ok(committed)) if expected.lines().eq(committed.lines()))
 }
 
+/// The release document's tree entry in a revision, read once for each
+/// revision `check` compares.
+struct Entry {
+    revision: String,
+    /// As [`history::entry_at`] gives it: empty when the document does not
+    /// exist in the revision.
+    entry: String,
+}
+
+impl Entry {
+    /// `None` when the revision cannot be read.
+    fn read(context: &Context, revision: String, path: &str) -> Option<Self> {
+        let entry = history::entry_at(context, &revision, path)?;
+        Some(Self { revision, entry })
+    }
+
+    fn mode(&self) -> &str {
+        history::mode(&self.entry)
+    }
+
+    /// The document's text, empty when it does not exist, and `None` when it
+    /// cannot be read as UTF-8 text.
+    fn text(&self, context: &Context, path: &str) -> Option<String> {
+        match self.entry.as_str() {
+            "" => Some(String::new()),
+            _ => history::document_at(context, &self.revision, path),
+        }
+    }
+}
+
+/// Whether the change from `before` to `after` is a curation: it keeps the
+/// document's mode, or creates it as a regular file, and changes only its
+/// `## Unreleased` section as [`curates_unreleased`] allows. A revision that
+/// cannot be read is never one.
+fn curates(context: &Context, path: &str, before: &Option<Entry>, after: &Option<Entry>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            keeps_mode(before.mode(), after.mode())
+                && curates_unreleased(&before.text(context, path), &after.text(context, path))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a change from a document of mode `before` to one of mode `after`,
+/// each empty when there is no document, keeps its mode or creates it as a
+/// regular file, as a release or a curation may.
+fn keeps_mode(before: &str, after: &str) -> bool {
+    before == after || before.is_empty() && after == history::REGULAR_FILE
+}
+
 /// Whether the document `after` differs from `before` only in the body of its
-/// one `## Unreleased` section, as a pull request may change it to curate it.
-/// A missing document, or one that is not UTF-8, is never a curation.
+/// one `## Unreleased` section, as a pull request may change it to curate it,
+/// where a missing document is empty. An unreadable one, or one that is not
+/// UTF-8, is never a curation.
 fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
     matches!((before, after), (Some(before), Some(after)) if document::changes_only_unreleased(before, after))
 }
@@ -388,7 +500,10 @@ fn curates_unreleased(before: &Option<String>, after: &Option<String>) -> bool {
 /// add the section where a release would go, keeping the document's other
 /// bytes, line endings and mode, with a body of the curated shape: optional
 /// `**Breaking changes**` and `**Changes**` lead-ins, each followed by one
-/// `-` bullet list of single-paragraph items without raw HTML. Unless a release
+/// `-` bullet list of single-paragraph items without raw HTML. A missing
+/// document counts as empty, so a release commit may create it, and so may a
+/// curation, as a regular file holding only the `## Unreleased` section,
+/// beginning with its heading, with `\n` line endings. Unless a release
 /// commit is among them, the change as a whole must be such a curation too,
 /// which catches an edit made in a merge. A release commit carries a
 /// `Release: VERSION` trailer and writes exactly the notes generated for
@@ -418,27 +533,29 @@ pub fn check(
     let head = history::resolve(context, &head)?;
     let merge_base = history::merge_base(context, &base, &head)?;
     let editors = history::editors(context, &base, &head, &path)?;
-    let entry = |revision: &str| history::entry_at(context, revision, &path);
-    let mode =
-        |revision: &str| entry(revision).map(|entry| entry.split(' ').next().map(str::to_owned));
-    let document = |revision: &str| history::document_at(context, revision, &path);
-    let curates = |before: &str, after: &str| {
-        mode(before) == mode(after) && curates_unreleased(&document(before), &document(after))
-    };
-    let changed = entry(&merge_base) != entry(&head);
+    let entry = |revision: &str| Entry::read(context, revision.to_owned(), &path);
+    let (start, end) = (entry(&merge_base), entry(&head));
+    let changed = start.as_ref().map(|start| &start.entry) != end.as_ref().map(|end| &end.entry);
     let (mut releases, mut edits) = (0, Vec::new());
     for (sha, release) in &editors {
-        if curates(&format!("{sha}^1"), sha) {
+        let (before, after) = (entry(&format!("{sha}^1")), entry(sha));
+        if curates(context, &path, &before, &after) {
             continue;
         }
-        if !release.is_empty() && writes_generated_notes(context, sha, release, &path) {
+        let released = match (&before, &after) {
+            (Some(before), Some(after)) if !release.is_empty() => {
+                writes_generated_notes(context, release, &path, before, after)
+            }
+            _ => false,
+        };
+        if released {
             releases += 1;
         } else {
             edits.push((sha.get(..12).unwrap_or(sha), !release.is_empty()));
         }
     }
-    let confined = releases > 0 || curates(&merge_base, &head);
-    if changed && (!edits.is_empty() || !confined) {
+    let confined = || releases > 0 || curates(context, &path, &start, &end);
+    if changed && (!edits.is_empty() || !confined()) {
         let commits = if edits.is_empty() {
             "a merge".to_owned()
         } else {
@@ -451,7 +568,7 @@ pub fn check(
             ""
         };
         return Err(Error::new(format!(
-            "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section just before the first `##` heading or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one `-` bullet list, then an optional `**Changes**` lead-in and one `-` bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
+            "{path} is generated from Git history when a release is prepared, so a pull request may change it only by adding a `## Unreleased` section just before the first `##` heading, or creating the file holding only that section, as a regular file with `\\n` line endings that begins with its heading, or changing that section's body, keeping every other byte and the line endings, with a body of an optional `**Breaking changes**` lead-in and one `-` bullet list, then an optional `**Changes**` lead-in and one `-` bullet list, each item one paragraph without raw HTML, but {commits} changes more: revert that change, write the release note as the pull request title, and describe any breaking change in a `Breaking:` paragraph of the description{trailer}"
         )));
     }
     bake::value(BTreeMap::from([
@@ -507,9 +624,13 @@ mod tests {
     }
 
     impl UpdateIo for FailingUpdateIo {
-        fn create_temporary(&mut self, directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+        fn create_temporary(
+            &mut self,
+            directory: &Path,
+            exists: bool,
+        ) -> io::Result<tempfile::NamedTempFile> {
             self.fail_if(UpdateOperation::CreateTemporary)?;
-            self.system.create_temporary(directory)
+            self.system.create_temporary(directory, exists)
         }
 
         fn write(&mut self, file: &mut File, contents: &[u8]) -> io::Result<()> {
@@ -554,8 +675,14 @@ mod tests {
             let mut operations = FailingUpdateIo::new(Some(operation));
 
             assert!(
-                update_file_with(directory.path(), &destination, "## v1\n", &mut operations)
-                    .is_err()
+                update_file_with(
+                    directory.path(),
+                    &destination,
+                    "## v1\n",
+                    true,
+                    &mut operations
+                )
+                .is_err()
             );
             assert_eq!(fs::read_to_string(destination).unwrap(), "## Unreleased\n");
         }
@@ -568,8 +695,42 @@ mod tests {
         fs::write(&destination, "## Unreleased\n").unwrap();
         let mut operations = FailingUpdateIo::new(None);
 
-        update_file_with(directory.path(), &destination, "## v1\n", &mut operations).unwrap();
+        update_file_with(
+            directory.path(),
+            &destination,
+            "## v1\n",
+            true,
+            &mut operations,
+        )
+        .unwrap();
 
         assert_eq!(fs::read_to_string(destination).unwrap(), "## v1\n");
+    }
+
+    #[test]
+    fn a_new_document_is_created_without_reading_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("releases.md");
+        let mut operations = FailingUpdateIo::new(Some(UpdateOperation::Permissions));
+
+        update_file_with(
+            directory.path(),
+            &destination,
+            "## v1\n",
+            false,
+            &mut operations,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "## v1\n");
+        // The same permissions as a file created in the usual way.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let probe = directory.path().join("probe");
+            fs::File::create(&probe).unwrap();
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&destination), mode(&probe));
+        }
     }
 }

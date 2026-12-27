@@ -487,14 +487,25 @@ fn verification_reports_missing_inputs() {
         );
     }
 
-    // The document is missing from the candidate, then from its parent.
+    // A candidate without the document has nothing to verify, but one missing
+    // from the parent counts as empty, so only the section is missing.
     fs::remove_file(fixture.root().join("releases.md")).unwrap();
     fixture.commit(&[], "Remove the notes.");
     let error = fixture.call("releases:verify", &["v0.2.0"]).unwrap_err();
     assert!(error.to_string().contains(":./releases.md"), "{error}");
     fixture.commit(&[("releases.md", RELEASES)], "Restore the notes.");
     let error = fixture.call("releases:verify", &["v0.2.0"]).unwrap_err();
-    assert!(error.to_string().contains(":./releases.md"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("release heading \"v0.2.0\" not found"),
+        "{error}"
+    );
+    // A document outside the repository cannot be read from its history.
+    let error = fixture
+        .call("releases:verify", &["v0.2.0", "--path", "../outside.md"])
+        .unwrap_err();
+    assert!(error.to_string().contains(":./../outside.md"), "{error}");
 }
 
 #[test]
@@ -1236,4 +1247,324 @@ fn a_pull_request_can_add_the_unreleased_section_after_a_release() {
             .unwrap()
             .starts_with("\n**Breaking changes**\n\n- Next, as it shipped.\n\n**Changes**")
     );
+}
+
+/// A project that has never been released, with no release document, and the
+/// SHA of its last commit.
+fn unreleased_project() -> (Fixture, String) {
+    let fixture = Fixture::empty();
+    fixture.commit(
+        &[("Cargo.toml", MANIFEST), ("src/lib.rs", "// Library.\n")],
+        "Initial commit.",
+    );
+    let base = fixture.commit(
+        &[("src/parser.rs", "// Parser.\n")],
+        "Add the parser. (#2)\n\nBreaking: `parse` changed before any release.",
+    );
+    (fixture, base)
+}
+
+/// The changes of the first release of [`unreleased_project`], after `newer`.
+fn first_changes(fixture: &Fixture, newer: &str) -> String {
+    let initial = fixture.sha("Initial commit.");
+    format!(
+        "{newer}- Add the parser. ([#2]({REPOSITORY}/pull/2))\n- Initial commit. ([{}]({REPOSITORY}/commit/{initial}))\n",
+        &initial[..7]
+    )
+}
+
+/// The Git mode of the release document at `revision`.
+fn mode(fixture: &Fixture, revision: &str) -> String {
+    let entry = fixture.git(&["ls-tree", revision, "--", "releases.md"]);
+    entry.split(' ').next().unwrap().to_owned()
+}
+
+/// The notes of the first release of [`unreleased_project`].
+fn first_notes(fixture: &Fixture) -> String {
+    format!(
+        "**Breaking changes**\n\n- `parse` changed before any release. ([#2]({REPOSITORY}/pull/2))\n\n**Changes**\n\n{}",
+        first_changes(fixture, "")
+    )
+}
+
+#[test]
+fn the_first_release_is_previewed_without_a_document() {
+    let (fixture, _) = unreleased_project();
+    assert_eq!(
+        fixture.call("releases:notes", &["Unreleased"]).unwrap(),
+        first_notes(&fixture)
+    );
+    let error = fixture.call("releases:notes", &["v0.1.0"]).unwrap_err();
+    assert!(error.to_string().contains("releases.md: "), "{error}");
+}
+
+#[test]
+fn a_first_release_creates_the_missing_document() {
+    let (fixture, _) = unreleased_project();
+    fixture.call("releases:update", &["v0.1.0"]).unwrap();
+    assert_eq!(
+        fixture.releases(),
+        format!("## v0.1.0\n\n{}", first_notes(&fixture))
+    );
+    // The document has the permissions of a file created in the usual way.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(fixture.root().join("probe"), "").unwrap();
+        let permissions = |path: &str| {
+            fs::metadata(fixture.root().join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+        };
+        assert_eq!(permissions("releases.md"), permissions("probe"));
+    }
+}
+
+/// [`unreleased_project`] with a release commit that creates the document
+/// holding its first release's notes, written without `releases:update`.
+fn released_project() -> (Fixture, String, String) {
+    let (fixture, base) = unreleased_project();
+    let notes = format!("## v0.1.0\n\n{}", first_notes(&fixture));
+    let release = fixture.commit(
+        &[("releases.md", &notes)],
+        "Bump minor version.\n\nRelease: v0.1.0",
+    );
+    assert_eq!(mode(&fixture, &release), "100644");
+    (fixture, base, release)
+}
+
+#[test]
+fn a_first_release_commit_verifies_against_no_document() {
+    let (fixture, _, _) = released_project();
+    assert_eq!(
+        fixture.call("releases:verify", &["v0.1.0"]).unwrap(),
+        serde_json::json!({"version": "v0.1.0", "commits": 2})
+    );
+}
+
+#[test]
+fn a_first_release_commit_may_create_the_document() {
+    let (fixture, base, _) = released_project();
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        serde_json::json!({"changed": true, "curated": false, "release": true})
+    );
+
+    // A release commit that creates it in another mode, or with other notes, is
+    // not a release.
+    fixture.git(&["switch", "--quiet", "--create", "executable", &base]);
+    fixture.call("releases:update", &["v0.1.0"]).unwrap();
+    fixture.git(&["add", "--chmod=+x", "releases.md"]);
+    fixture.git(&[
+        "commit",
+        "--quiet",
+        "--message",
+        "Bump minor version.\n\nRelease: v0.1.0",
+    ]);
+    let executable = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&["switch", "--quiet", "--force", "--create", "by-hand", &base]);
+    let by_hand = fixture.commit(
+        &[("releases.md", "## v0.1.0\n\n- By hand.\n")],
+        "Bump minor version.\n\nRelease: v0.1.0",
+    );
+    for sha in [executable, by_hand] {
+        let error = fixture
+            .call("releases:check", &[&base, "--head", &sha])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(&sha[..12]) && error.to_string().contains("trailer counts"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn an_update_reports_a_document_it_cannot_create() {
+    let (fixture, _) = unreleased_project();
+    let error = fixture
+        .call(
+            "releases:update",
+            &["v0.1.0", "--path", "missing/releases.md"],
+        )
+        .unwrap_err();
+    assert!(!fixture.root().join("missing").exists(), "{error}");
+    // A dangling symlink is an error, and stays as it is.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("elsewhere.md", fixture.root().join("releases.md")).unwrap();
+        assert!(fixture.call("releases:update", &["v0.1.0"]).is_err());
+        let link = fs::symlink_metadata(fixture.root().join("releases.md")).unwrap();
+        assert!(link.file_type().is_symlink());
+    }
+}
+
+#[test]
+fn a_pull_request_can_create_the_document_with_only_a_curated_unreleased_section() {
+    let (fixture, base) = unreleased_project();
+    let body = "**Breaking changes**\n\n- None, as nothing was released.\n\n**Changes**\n\n- The first release.\n";
+    let curation = format!("## Unreleased\n\n{body}");
+    fixture.commit(
+        &[("releases.md", &curation)],
+        "Curate the first release. (#3)",
+    );
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        serde_json::json!({"changed": true, "curated": true, "release": false})
+    );
+
+    // The release keeps the curated list in place of the paragraphs before it.
+    fixture.release("v0.1.0");
+    assert_eq!(
+        fixture.releases(),
+        format!(
+            "## v0.1.0\n\n**Breaking changes**\n\n- None, as nothing was released.\n\n**Changes**\n\n- The first release.\n{}",
+            first_changes(
+                &fixture,
+                &format!("- Curate the first release. ([#3]({REPOSITORY}/pull/3))\n")
+            )
+        )
+    );
+    assert!(fixture.call("releases:verify", &["v0.1.0"]).is_ok());
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        serde_json::json!({"changed": true, "curated": false, "release": true})
+    );
+
+    // Anything more, a body of another shape, other line endings or another
+    // mode is not a curation.
+    let mut wrong = vec![
+        "# Releases\n\n## Unreleased\n",
+        "## Unreleased\n\nProse.\n",
+        "## Unreleased\r\n\r\n- A.\r\n",
+        "## Unreleased\n\n- A.\n\n## v0.0.1\n",
+        "\n## Unreleased\n\n- A.\n",
+        "executable",
+    ];
+    if cfg!(unix) {
+        wrong.push("symlink");
+    }
+    for case in wrong {
+        fixture.git(&["switch", "--quiet", "--force", "--create", "wrong", &base]);
+        fixture.git(&["clean", "--quiet", "--force"]);
+        match case {
+            "executable" => {
+                fixture.write("releases.md", &curation);
+                fixture.git(&["add", "--chmod=+x", "releases.md"]);
+            }
+            #[cfg(unix)]
+            "symlink" => {
+                fixture.write("elsewhere.md", &curation);
+                std::os::unix::fs::symlink("elsewhere.md", fixture.root().join("releases.md"))
+                    .unwrap();
+                fixture.git(&["add", "--all"]);
+            }
+            contents => {
+                fixture.write("releases.md", contents);
+                fixture.git(&["add", "--all"]);
+            }
+        }
+        fixture.git(&["commit", "--quiet", "--message", "Add the notes. (#4)"]);
+        let sha = fixture.git(&["rev-parse", "HEAD"]);
+        let error = fixture.call("releases:check", &[&base]).unwrap_err();
+        assert!(error.to_string().contains(&sha[..12]), "{case:?}: {error}");
+        fixture.git(&["switch", "--quiet", "--force", "main"]);
+        fixture.git(&["branch", "--quiet", "--delete", "--force", "wrong"]);
+    }
+    assert_eq!(mode(&fixture, "main"), "100644");
+}
+
+#[test]
+fn a_document_is_created_only_where_none_was() {
+    // Deleting a document and creating it again is refused at the deletion.
+    let fixture = Fixture::new(RELEASES);
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&["rm", "--quiet", "releases.md"]);
+    fixture.git(&["commit", "--quiet", "--message", "Remove the notes. (#7)"]);
+    let deletion = fixture.git(&["rev-parse", "HEAD"]);
+    let creation = fixture.commit(
+        &[("releases.md", "## Unreleased\n")],
+        "Create the notes. (#8)",
+    );
+    let error = fixture.call("releases:check", &[&base]).unwrap_err();
+    assert!(
+        error.to_string().contains(&deletion[..12]) && !error.to_string().contains(&creation[..12]),
+        "{error}"
+    );
+
+    // So is a deletion made in a merge, which the change as a whole shows.
+    fixture.git(&["switch", "--quiet", "--create", "side", &base]);
+    fixture.commit(&[("src/side.rs", "// Side.\n")], "Add a side. (#9)");
+    fixture.git(&["switch", "--quiet", "--create", "merged", &base]);
+    fixture.git(&["merge", "--quiet", "--no-ff", "--no-commit", "side"]);
+    fixture.git(&["rm", "--quiet", "releases.md"]);
+    fixture.git(&["commit", "--quiet", "--no-edit"]);
+    fixture.commit(
+        &[("releases.md", "## Unreleased\n")],
+        "Create the notes. (#8)",
+    );
+    let error = fixture.call("releases:check", &[&base]).unwrap_err();
+    assert!(
+        error.to_string().contains("but a merge changes more"),
+        "{error}"
+    );
+
+    // So is a creation by a root commit, which has no parent to compare with,
+    // merged in from an unrelated history, even with a `Release:` trailer.
+    fixture.git(&["switch", "--quiet", "--orphan", "unrelated"]);
+    let root = fixture.commit(
+        &[("releases.md", "## Unreleased\n")],
+        "Bump minor version.\n\nRelease: v0.2.0",
+    );
+    fixture.git(&["switch", "--quiet", "--force", "--create", "joined", &base]);
+    fixture.git(&["rm", "--quiet", "releases.md"]);
+    fixture.git(&["commit", "--quiet", "--message", "Remove the notes. (#7)"]);
+    fixture.git(&[
+        "merge",
+        "--quiet",
+        "--no-edit",
+        "--allow-unrelated-histories",
+        "unrelated",
+    ]);
+    let error = fixture.call("releases:check", &[&base]).unwrap_err();
+    assert!(error.to_string().contains(&root[..12]), "{error}");
+
+    // A creation, a curation and a release in one pull request pass.
+    let (fixture, base) = unreleased_project();
+    fixture.commit(
+        &[("releases.md", "## Unreleased\n")],
+        "Create the notes. (#3)",
+    );
+    fixture.commit(
+        &[(
+            "releases.md",
+            "## Unreleased\n\n**Breaking changes**\n\n- None.\n",
+        )],
+        "Curate the notes. (#4)",
+    );
+    fixture.release("v0.1.0");
+    assert!(
+        fixture
+            .releases()
+            .starts_with("## v0.1.0\n\n**Breaking changes**\n\n- None.\n\n")
+    );
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        serde_json::json!({"changed": true, "curated": false, "release": true})
+    );
+}
+
+#[test]
+fn a_curation_of_an_empty_document_begins_with_its_heading() {
+    let (fixture, _) = unreleased_project();
+    let base = fixture.commit(&[("releases.md", "")], "Start the notes. (#3)");
+    for (contents, curated) in [("\n## Unreleased\n", false), ("## Unreleased\n", true)] {
+        fixture.git(&["reset", "--quiet", "--hard", &base]);
+        fixture.commit(&[("releases.md", contents)], "Curate the notes. (#4)");
+        assert_eq!(
+            fixture.call("releases:check", &[&base]).is_ok(),
+            curated,
+            "{contents:?}"
+        );
+    }
 }

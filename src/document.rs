@@ -285,8 +285,9 @@ fn is_curated_shape(body: &str) -> bool {
 
 /// Whether `after` differs from `before` only in the body of their one
 /// `Unreleased` section, or only by adding that section, `## Unreleased` on a
-/// line of its own after any blank lines, where a release would go: just
-/// before the first `##` heading, or at the end. Every other byte is unchanged, the document keeps
+/// line of its own after any blank lines, or at the very start of an empty or
+/// missing document, where a release would go: just before the first
+/// `##` heading, or at the end. Every other byte is unchanged, the document keeps
 /// its line endings, and the new body has the curated shape.
 pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
     let (old, new) = (headings(before), headings(after));
@@ -308,7 +309,12 @@ pub(crate) fn changes_only_unreleased(before: &str, after: &str) -> bool {
             let added = after[..new_body.start]
                 .strip_prefix(&before[..start])
                 .and_then(|added| added.strip_suffix(&format!("## Unreleased{ending}")))
-                .is_some_and(|blank| blank.split(ending).all(str::is_empty));
+                .is_some_and(|blank| {
+                    // An empty document, or one the section creates, begins
+                    // with its heading.
+                    blank.split(ending).all(str::is_empty)
+                        && (!before.is_empty() || blank.is_empty())
+                });
             old.iter().all(|heading| heading.title != "Unreleased")
                 && added
                 && before[start..] == after[new_body.end..]
