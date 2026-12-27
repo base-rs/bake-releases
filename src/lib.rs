@@ -409,26 +409,72 @@ pub fn verify(
 /// it from the history of the commit's first parent, keeping its mode, or
 /// creating it as a regular file when the parent has none. A hand edit whose
 /// message carries a copied or forged trailer does not.
-fn writes_generated_notes(context: &Context, sha: &str, version: &str, path: &str) -> bool {
-    let parent = format!("{sha}^1");
-    let entry = |revision: &str| history::entry_at(context, revision, path);
-    let (Some(before), Some(after)) = (entry(&parent), entry(sha)) else {
-        return false;
-    };
-    if !keeps_mode(history::mode(&before), history::mode(&after)) {
+fn writes_generated_notes(
+    context: &Context,
+    version: &str,
+    path: &str,
+    before: &Entry,
+    after: &Entry,
+) -> bool {
+    let (parent, sha) = (&before.revision, &after.revision);
+    if !keeps_mode(before.mode(), after.mode()) {
         return false;
     }
-    let document = match before.as_str() {
+    let document = match before.entry.as_str() {
         "" => Ok(String::new()),
-        _ => history::file_at(context, &parent, path),
+        _ => history::file_at(context, parent, path),
     };
     let expected = document.and_then(|document| {
         let options = Options::default();
-        let generated = generate(context, Some(version), &parent, options, &document, path)?;
+        let generated = generate(context, Some(version), parent, options, &document, path)?;
         insert_notes(&document, version, &generated.require_commits()?.notes)
     });
     let committed = history::file_at(context, sha, path);
     matches!((expected, committed), (Ok(expected), Ok(committed)) if expected.lines().eq(committed.lines()))
+}
+
+/// The release document's tree entry in a revision, read once for each
+/// revision `check` compares.
+struct Entry {
+    revision: String,
+    /// As [`history::entry_at`] gives it: empty when the document does not
+    /// exist in the revision.
+    entry: String,
+}
+
+impl Entry {
+    /// `None` when the revision cannot be read.
+    fn read(context: &Context, revision: String, path: &str) -> Option<Self> {
+        let entry = history::entry_at(context, &revision, path)?;
+        Some(Self { revision, entry })
+    }
+
+    fn mode(&self) -> &str {
+        history::mode(&self.entry)
+    }
+
+    /// The document's text, empty when it does not exist, and `None` when it
+    /// cannot be read as UTF-8 text.
+    fn text(&self, context: &Context, path: &str) -> Option<String> {
+        match self.entry.as_str() {
+            "" => Some(String::new()),
+            _ => history::document_at(context, &self.revision, path),
+        }
+    }
+}
+
+/// Whether the change from `before` to `after` is a curation: it keeps the
+/// document's mode, or creates it as a regular file, and changes only its
+/// `## Unreleased` section as [`curates_unreleased`] allows. A revision that
+/// cannot be read is never one.
+fn curates(context: &Context, path: &str, before: &Option<Entry>, after: &Option<Entry>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            keeps_mode(before.mode(), after.mode())
+                && curates_unreleased(&before.text(context, path), &after.text(context, path))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a change from a document of mode `before` to one of mode `after`,
@@ -487,37 +533,29 @@ pub fn check(
     let head = history::resolve(context, &head)?;
     let merge_base = history::merge_base(context, &base, &head)?;
     let editors = history::editors(context, &base, &head, &path)?;
-    let entry = |revision: &str| history::entry_at(context, revision, &path);
-    // The document's mode and text, each empty when it does not exist, the
-    // text `None` when it is not UTF-8; `None` when the revision cannot be read.
-    let document = |revision: &str| {
-        let entry = entry(revision)?;
-        let text = match entry.as_str() {
-            "" => Some(String::new()),
-            _ => history::document_at(context, revision, &path),
-        };
-        Some((history::mode(&entry).to_owned(), text))
-    };
-    let curates = |before: &str, after: &str| match (document(before), document(after)) {
-        (Some((before_mode, before)), Some((after_mode, after))) => {
-            keeps_mode(&before_mode, &after_mode) && curates_unreleased(&before, &after)
-        }
-        _ => false,
-    };
-    let changed = entry(&merge_base) != entry(&head);
+    let entry = |revision: &str| Entry::read(context, revision.to_owned(), &path);
+    let (start, end) = (entry(&merge_base), entry(&head));
+    let changed = start.as_ref().map(|start| &start.entry) != end.as_ref().map(|end| &end.entry);
     let (mut releases, mut edits) = (0, Vec::new());
     for (sha, release) in &editors {
-        if curates(&format!("{sha}^1"), sha) {
+        let (before, after) = (entry(&format!("{sha}^1")), entry(sha));
+        if curates(context, &path, &before, &after) {
             continue;
         }
-        if !release.is_empty() && writes_generated_notes(context, sha, release, &path) {
+        let released = match (&before, &after) {
+            (Some(before), Some(after)) if !release.is_empty() => {
+                writes_generated_notes(context, release, &path, before, after)
+            }
+            _ => false,
+        };
+        if released {
             releases += 1;
         } else {
             edits.push((sha.get(..12).unwrap_or(sha), !release.is_empty()));
         }
     }
-    let confined = releases > 0 || curates(&merge_base, &head);
-    if changed && (!edits.is_empty() || !confined) {
+    let confined = || releases > 0 || curates(context, &path, &start, &end);
+    if changed && (!edits.is_empty() || !confined()) {
         let commits = if edits.is_empty() {
             "a merge".to_owned()
         } else {

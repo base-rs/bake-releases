@@ -1553,3 +1553,18 @@ fn a_document_is_created_only_where_none_was() {
         serde_json::json!({"changed": true, "curated": false, "release": true})
     );
 }
+
+#[test]
+fn a_curation_of_an_empty_document_begins_with_its_heading() {
+    let (fixture, _) = unreleased_project();
+    let base = fixture.commit(&[("releases.md", "")], "Start the notes. (#3)");
+    for (contents, curated) in [("\n## Unreleased\n", false), ("## Unreleased\n", true)] {
+        fixture.git(&["reset", "--quiet", "--hard", &base]);
+        fixture.commit(&[("releases.md", contents)], "Curate the notes. (#4)");
+        assert_eq!(
+            fixture.call("releases:check", &[&base]).is_ok(),
+            curated,
+            "{contents:?}"
+        );
+    }
+}
