@@ -218,6 +218,35 @@ pub(crate) fn superseded(
     }))
 }
 
+/// Check that `since`, the commit that the notes for `until` start after when
+/// no earlier release tag bounds them, is an ancestor of `until`: any other
+/// commit would leave out an arbitrary part of the history.
+pub(crate) fn require_ancestor(context: &Context, since: &str, until: &str) -> Result<()> {
+    let (code, _) = run(
+        context,
+        "git",
+        &[
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            since,
+            until,
+        ],
+        &[0, 1],
+    )
+    .map_err(|error| {
+        Error::new(format!(
+            "Cargo metadata bake.release.notes-since {since:?} must name a commit in this clone, whose history must reach it, so a shallow clone needs the whole history: {error}"
+        ))
+    })?;
+    if code != 0 {
+        return Err(Error::new(format!(
+            "Cargo metadata bake.release.notes-since {since:?} is not an ancestor of {until}"
+        )));
+    }
+    Ok(())
+}
+
 /// The best common ancestor of `base` and `head`.
 pub(crate) fn merge_base(context: &Context, base: &str, head: &str) -> Result<String> {
     let output = git_text(context, &["merge-base", "--end-of-options", base, head])?;
@@ -283,15 +312,24 @@ pub(crate) fn pathspec(scope: &[String], excluded: &[String]) -> Vec<String> {
 }
 
 /// The newest tag beginning with `prefix`, whose remainder is a semantic
-/// version below `below` (when given), that is reachable from `until`.
+/// version below `below` (when given), that is reachable from `until` and,
+/// when `boundary` is given, comes after it: tags on or before a project's
+/// `notes-since`, such as those of the history a fork inherited, are not its
+/// releases.
 pub(crate) fn previous_tag(
     context: &Context,
     prefix: &str,
     until: &str,
     below: Option<&Version>,
+    boundary: Option<&str>,
 ) -> Result<Option<String>> {
     let pattern = format!("{prefix}*");
-    let tags = git_text(context, &["tag", "--merged", until, "--list", &pattern])?;
+    let mut arguments = vec!["tag", "--merged", until];
+    if let Some(boundary) = boundary {
+        arguments.extend(["--contains", boundary, "--no-merged", boundary]);
+    }
+    arguments.extend(["--list", &pattern]);
+    let tags = git_text(context, &arguments)?;
     Ok(tags
         .lines()
         .filter_map(|tag| {
