@@ -1,5 +1,12 @@
 # Releases
 
+## v0.3.16
+
+- Start a project's first release notes after the commit that `notes-since` names, so that a fork leaves out the history it inherited. ([#57](https://github.com/base-rs/bake-releases/pull/57))
+- Update base-project to 0.2.0 and bake-cargo to 0.16.0. ([#56](https://github.com/base-rs/bake-releases/pull/56))
+- Update base-project to 0.1.20, bake-test to 0.4.3 and bake to 0.30.1. ([#55](https://github.com/base-rs/bake-releases/pull/55))
+- Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#54](https://github.com/base-rs/bake-releases/pull/54))
+
 ## v0.3.15
 
 - Recognize a release commit by the one version heading it adds to `releases.md`, so that `releases:check` accepts a release with no `Release:` trailer. ([#52](https://github.com/base-rs/bake-releases/pull/52))

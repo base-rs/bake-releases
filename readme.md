@@ -66,6 +66,13 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.3.16
+
+- Start a project's first release notes after the commit that `notes-since` names, so that a fork leaves out the history it inherited. ([#57](https://github.com/base-rs/bake-releases/pull/57))
+- Update base-project to 0.2.0 and bake-cargo to 0.16.0. ([#56](https://github.com/base-rs/bake-releases/pull/56))
+- Update base-project to 0.1.20, bake-test to 0.4.3 and bake to 0.30.1. ([#55](https://github.com/base-rs/bake-releases/pull/55))
+- Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#54](https://github.com/base-rs/bake-releases/pull/54))
+
 ### v0.3.15
 
 - Recognize a release commit by the one version heading it adds to `releases.md`, so that `releases:check` accepts a release with no `Release:` trailer. ([#52](https://github.com/base-rs/bake-releases/pull/52))
@@ -74,15 +81,6 @@ See [releases.md](releases.md) for the full release history.
 
 - Count a missing releases.md as empty, so that a project's first release, or a curation of its notes before it, can create the file. ([#50](https://github.com/base-rs/bake-releases/pull/50))
 - Update serde to 1.0.230 in the lockfile, since 1.0.229 was yanked. ([#49](https://github.com/base-rs/bake-releases/pull/49))
-
-### v0.3.13
-
-- Let a pull request curate the next release's breaking changes in `## Unreleased`, whose list replaces the `Breaking:` paragraphs of the commits up to the curation. ([#47](https://github.com/base-rs/bake-releases/pull/47))
-- Update bake to 0.30 and bake-cargo to 0.14. ([#46](https://github.com/base-rs/bake-releases/pull/46))
-- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#45](https://github.com/base-rs/bake-releases/pull/45))
-- Run tasks with bake::main(), which reports errors through base-console. ([#44](https://github.com/base-rs/bake-releases/pull/44))
-- Let the private task package accept newer Bake tooling. ([#43](https://github.com/base-rs/bake-releases/pull/43))
-- Say what counts as a breaking change in the release notes guide, with an example. ([#41](https://github.com/base-rs/bake-releases/pull/41))
 
 <!-- bake-readme:releases:end -->
 
