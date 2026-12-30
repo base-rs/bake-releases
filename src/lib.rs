@@ -147,7 +147,20 @@ fn generate(
             let below = version
                 .and_then(|version| version.strip_prefix(&project.tag_prefix))
                 .and_then(Version::parse);
-            history::previous_tag(context, &project.tag_prefix, until, below.as_ref())?
+            // The notes start after the later of the boundary and the newest
+            // release tag after it.
+            let boundary = project.notes_since.as_deref();
+            if let Some(boundary) = boundary {
+                history::require_ancestor(context, boundary, until)?;
+            }
+            history::previous_tag(
+                context,
+                &project.tag_prefix,
+                until,
+                below.as_ref(),
+                boundary,
+            )?
+            .or_else(|| boundary.map(str::to_owned))
         }
     };
     let mut excluded = project.notes_exclude;
@@ -218,7 +231,9 @@ pub fn notes(
         help = "Release document relative to the project root."
     )]
     path: PathBuf,
-    #[bake(help = "Revision of the previous release; by default, the newest earlier release tag.")]
+    #[bake(
+        help = "Revision of the previous release; by default, the newest earlier release tag, or else the manifest's `notes-since`."
+    )]
     since: Option<String>,
     #[bake(help = "Git pathspec of the commits that count; by default, the whole repository.")]
     scope: Vec<String>,
@@ -258,7 +273,9 @@ pub fn update(
     context: &mut Context,
     version: String,
     #[bake(default = "releases.md")] path: PathBuf,
-    #[bake(help = "Revision of the previous release; by default, the newest earlier release tag.")]
+    #[bake(
+        help = "Revision of the previous release; by default, the newest earlier release tag, or else the manifest's `notes-since`."
+    )]
     since: Option<String>,
     #[bake(help = "Git pathspec of the commits that count; by default, the whole repository.")]
     scope: Vec<String>,
@@ -304,7 +321,9 @@ pub fn update(
 #[bake::task]
 pub fn pending(
     context: &mut Context,
-    #[bake(help = "Revision of the previous release; by default, the newest release tag.")]
+    #[bake(
+        help = "Revision of the previous release; by default, the newest release tag, or else the manifest's `notes-since`."
+    )]
     since: Option<String>,
     #[bake(help = "Git pathspec of the commits that count; by default, the whole repository.")]
     scope: Vec<String>,
@@ -365,7 +384,9 @@ pub fn verify(
     version: String,
     #[bake(default = "HEAD", help = "The release commit or merge candidate.")] sha: String,
     #[bake(default = "releases.md")] path: PathBuf,
-    #[bake(help = "Revision of the previous release; by default, the newest earlier release tag.")]
+    #[bake(
+        help = "Revision of the previous release; by default, the newest earlier release tag, or else the manifest's `notes-since`."
+    )]
     since: Option<String>,
     #[bake(help = "Git pathspec of the commits that count; by default, the whole repository.")]
     scope: Vec<String>,
@@ -455,7 +476,7 @@ enum Judgement {
 
 /// Judge the commit `after`, abbreviated `short`, whose first parent is `before` and whose `Release:` trailers are `trailer`, one a line, empty when it has none.
 ///
-/// It is a release commit when it adds exactly one `##` version heading, the checked-out manifest's tag prefix followed by a semantic version above every such tag reachable from its first parent, any trailer names the same version, and it writes exactly the notes `releases:update` generates for that version from its first parent's history, keeping the document's mode or creating it as a regular file. Other headings it adds are judged by that comparison. A commit that adds no version heading is a hand edit, and is refused as a release when it has a trailer. Package versions are not read here, so a commit that adds the generated section for a version its manifests do not raise is a release commit to this check; `bake-cargo` publishes only a version the manifests raise, and requires its heading.
+/// It is a release commit when it adds exactly one `##` version heading, the checked-out manifest's tag prefix followed by a semantic version above every such tag reachable from its first parent that comes after any `notes-since` commit, any trailer names the same version, and it writes exactly the notes `releases:update` generates for that version from its first parent's history, keeping the document's mode or creating it as a regular file. Other headings it adds are judged by that comparison. A commit that adds no version heading is a hand edit, and is refused as a release when it has a trailer. Package versions are not read here, so a commit that adds the generated section for a version its manifests do not raise is a release commit to this check; `bake-cargo` publishes only a version the manifests raise, and requires its heading.
 fn judge(
     context: &Context,
     short: &str,
@@ -471,13 +492,12 @@ fn judge(
     if added.is_empty() && trailers.is_empty() {
         return Ok(Judgement::Edit);
     }
-    let prefix = Project::read(context.root())
-        .map_err(|error| {
-            Error::new(format!(
-                "releases:check reads the tag prefix from the checked-out manifest to judge {short}, which adds a `##` heading or has a `Release:` trailer: {error}"
-            ))
-        })?
-        .tag_prefix;
+    let project = Project::read(context.root()).map_err(|error| {
+        Error::new(format!(
+            "releases:check reads the tag prefix from the checked-out manifest to judge {short}, which adds a `##` heading or has a `Release:` trailer: {error}"
+        ))
+    })?;
+    let prefix = project.tag_prefix;
     let form = if prefix.is_empty() {
         "a semantic version".to_owned()
     } else {
@@ -521,10 +541,16 @@ fn judge(
             wrong.join(", ")
         ));
     }
-    let tag = history::previous_tag(context, &prefix, parent, None)
-        .ok()
-        .flatten()
-        .filter(|tag| parse(tag).is_some_and(|tagged| tagged >= *version));
+    let tag = history::previous_tag(
+        context,
+        &prefix,
+        parent,
+        None,
+        project.notes_since.as_deref(),
+    )
+    .ok()
+    .flatten()
+    .filter(|tag| parse(tag).is_some_and(|tagged| tagged >= *version));
     if let Some(tag) = tag {
         return refuse(format!(
             "{short} adds `## {heading}`, which is not above the {tag} tag"
@@ -663,7 +689,7 @@ pub fn check(
         let mut problems = Vec::new();
         if !refusals.is_empty() {
             problems.push(format!(
-                "{path} is generated from Git history, and beyond its `## Unreleased` section only a release commit may change it: one that adds a single version heading, the manifest's tag prefix followed by a semantic version above every such tag reachable from its first parent, leaves the document byte for byte as `releases:update VERSION` writes it from the history of that parent, keeping its mode or creating it as a regular file, and has no `Release:` trailer naming another version; {}. Prepare the release with the release task from the current branch rather than writing or editing its notes",
+                "{path} is generated from Git history, and beyond its `## Unreleased` section only a release commit may change it: one that adds a single version heading, the manifest's tag prefix followed by a semantic version above every such tag reachable from its first parent that comes after any `notes-since` commit, leaves the document byte for byte as `releases:update VERSION` writes it from the history of that parent, keeping its mode or creating it as a regular file, and has no `Release:` trailer naming another version; {}. Prepare the release with the release task from the current branch rather than writing or editing its notes",
                 refusals.join("; ")
             ));
         }

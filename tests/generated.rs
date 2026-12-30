@@ -424,6 +424,114 @@ fn uses_the_whole_history_without_a_previous_tag() {
 }
 
 #[test]
+fn notes_start_after_the_configured_commit_until_a_release_is_tagged() {
+    let fixture = Fixture::empty();
+    fixture.commit(&[("src/lib.rs", "// Imported.\n")], "Imported work. (#1)");
+    // A release tag of the inherited history, above the fork's first version.
+    fixture.git(&["tag", "v0.6.10"]);
+    let fork = fixture.commit(&[("src/lib.rs", "// Moved.\n")], "Move the imported crate.");
+    // A fork cut at an inherited release: a tag on the boundary is inherited too.
+    fixture.git(&["tag", "--annotate", "--message", "Inherited.", "v0.6.11"]);
+    let manifest = format!(
+        "[package]\nname = \"fixture\"\nrepository = \"{REPOSITORY}\"\n\n[package.metadata.bake.release]\nnotes-since = \"{fork}\"\n"
+    );
+    fixture.commit(&[("Cargo.toml", &manifest)], "Fork the crate. (#2)");
+    fixture.commit(&[("src/a.rs", "1\n")], "Add a feature. (#3)");
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+
+    let subjects = |arguments: &[&str]| -> Vec<String> {
+        let pending = fixture.call("releases:pending", arguments).unwrap();
+        pending
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|commit| commit["subject"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // The boundary and the commits it reaches are left out, unless `--since` says
+    // otherwise, and so are the inherited tags.
+    assert_eq!(
+        subjects(&[]),
+        ["Add a feature. (#3)", "Fork the crate. (#2)"]
+    );
+    assert_eq!(
+        fixture.call("releases:notes", &["Unreleased"]).unwrap(),
+        format!(
+            "- Add a feature. ([#3]({REPOSITORY}/pull/3))\n- Fork the crate. ([#2]({REPOSITORY}/pull/2))\n"
+        )
+    );
+    assert_eq!(
+        subjects(&["--since", &format!("{fork}^")]),
+        [
+            "Add a feature. (#3)",
+            "Fork the crate. (#2)",
+            "Move the imported crate."
+        ]
+    );
+
+    // The first release's notes, its verification and its check all start there.
+    fixture.git(&["switch", "--quiet", "--create", "release-v0.1.0"]);
+    let release = fixture.release("v0.1.0");
+    assert_eq!(
+        fixture.releases(),
+        format!(
+            "## v0.1.0\n\n- Add a feature. ([#3]({REPOSITORY}/pull/3))\n- Fork the crate. ([#2]({REPOSITORY}/pull/2))\n"
+        )
+    );
+    assert_eq!(
+        fixture
+            .call("releases:verify", &["v0.1.0", "--sha", &release])
+            .unwrap(),
+        serde_json::json!({"version": "v0.1.0", "commits": 2})
+    );
+    assert_eq!(
+        fixture.call("releases:check", &[&base]).unwrap(),
+        serde_json::json!({"changed": true, "curated": false, "release": true})
+    );
+
+    // Once a release is tagged, the tag bounds the notes instead.
+    fixture.git(&["tag", "v0.1.0"]);
+    fixture.commit(&[("src/b.rs", "1\n")], "Add another feature. (#4)");
+    assert_eq!(subjects(&[]), ["Add another feature. (#4)"]);
+}
+
+#[test]
+fn the_notes_boundary_must_be_an_ancestor() {
+    let fixture = Fixture::empty();
+    fixture.commit(&[("src/lib.rs", "// Start.\n")], "Start. (#1)");
+    fixture.git(&["switch", "--quiet", "--create", "side"]);
+    let side = fixture.commit(&[("src/side.rs", "1\n")], "Side. (#2)");
+    fixture.git(&["switch", "--quiet", "main"]);
+    fixture.commit(&[("src/a.rs", "1\n")], "Main. (#3)");
+    let boundary = |since: &str| {
+        fixture.write(
+            "Cargo.toml",
+            &format!("[workspace.metadata.bake.release]\nnotes-since = \"{since}\"\n"),
+        );
+        fixture
+            .call("releases:pending", &[])
+            .unwrap_err()
+            .to_string()
+    };
+    let error = boundary(&side);
+    assert!(
+        error.contains(&format!(
+            "Cargo metadata bake.release.notes-since \"{side}\" is not an ancestor of "
+        )),
+        "{error}"
+    );
+    for since in ["missing", ""] {
+        let error = boundary(since);
+        assert!(
+            error.contains(&format!(
+                "Cargo metadata bake.release.notes-since {since:?} must name a commit in this clone"
+            )),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn verifies_the_release_against_the_history_of_its_first_parent() {
     let fixture = Fixture::new(RELEASES);
     fixture.git(&["switch", "--quiet", "--create", "release-v0.2.0"]);

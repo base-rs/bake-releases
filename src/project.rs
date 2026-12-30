@@ -17,6 +17,9 @@ pub(crate) struct Project {
     pub(crate) tag_prefix: String,
     /// `bake.release.notes-exclude` metadata from the workspace and the package.
     pub(crate) notes_exclude: Vec<String>,
+    /// `bake.release.notes-since` metadata: the commit that the notes start after
+    /// when no earlier release tag bounds them.
+    pub(crate) notes_since: Option<String>,
 }
 
 fn release<'document>(document: &'document DocumentMut, section: &str) -> Option<&'document Item> {
@@ -84,10 +87,21 @@ impl Project {
                 Error::new("Cargo metadata bake.release.notes-exclude must be an array of strings")
             })?);
         }
+        let notes_since = sections
+            .iter()
+            .flatten()
+            .find_map(|item| item.get("notes-since"))
+            .map(|value| {
+                value.as_str().map(str::to_owned).ok_or_else(|| {
+                    Error::new("Cargo metadata bake.release.notes-since must be a string")
+                })
+            })
+            .transpose()?;
         Ok(Self {
             repository,
             tag_prefix,
             notes_exclude,
+            notes_since,
         })
     }
 }
@@ -116,6 +130,7 @@ mod tests {
                     repository: None,
                     tag_prefix: "v".to_owned(),
                     notes_exclude: Vec::new(),
+                    notes_since: None,
                 },
                 "{source:?}"
             );
@@ -128,6 +143,7 @@ mod tests {
 [package]
 repository = "https://github.com/base-rs/package"
 metadata.bake.release.notes-exclude = ["examples"]
+metadata.bake.release.notes-since = "package"
 
 [workspace.package]
 repository = "https://github.com/base-rs/workspace"
@@ -135,6 +151,7 @@ repository = "https://github.com/base-rs/workspace"
 [workspace.metadata.bake.release]
 tag-prefix = "base-v"
 notes-exclude = ["benchmarks"]
+notes-since = "23d0eb5"
 "#;
         assert_eq!(
             project(source).unwrap(),
@@ -142,6 +159,7 @@ notes-exclude = ["benchmarks"]
                 repository: Some("https://github.com/base-rs/package".to_owned()),
                 tag_prefix: "base-v".to_owned(),
                 notes_exclude: vec!["benchmarks".to_owned(), "examples".to_owned()],
+                notes_since: Some("23d0eb5".to_owned()),
             }
         );
         let inherited = "[package]\nrepository.workspace = true\n[workspace.package]\nrepository = \"https://github.com/base-rs/workspace\"\n";
@@ -156,6 +174,7 @@ notes-exclude = ["benchmarks"]
         assert!(project("[workspace.metadata.bake.release]\ntag-prefix = 1\n").is_err());
         assert!(project("[package.metadata.bake.release]\nnotes-exclude = \"x\"\n").is_err());
         assert!(project("[package.metadata.bake.release]\nnotes-exclude = [1]\n").is_err());
+        assert!(project("[package.metadata.bake.release]\nnotes-since = 1\n").is_err());
     }
 
     #[test]
